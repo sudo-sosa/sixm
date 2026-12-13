@@ -380,6 +380,10 @@ impl Host {
                         }
                     }
                 }
+                if name == "sixm:mode" && !self.running.contains_key("traffic") && self.dir.join("traffic/resource.toml").is_file() {
+                    heard = true;
+                    self.handle.emit(Target::Player(from), "sixm:traffic", vec![Json::Bool(false)]);
+                }
                 if !heard {
                     (self.log)(format!("#{from} sent event `{name}`, which no resource listens for: dropped"));
                 }
