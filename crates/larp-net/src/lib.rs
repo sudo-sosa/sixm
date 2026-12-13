@@ -2131,6 +2131,32 @@ mod tests {
     }
 
     /// Car radio datagrams reach nearby peers in the same zone for both a
+    /// In a small session a player between `RELEVANT` and the 450 m the games
+    /// keep others shown still gets every state, not one a second.
+    #[test]
+    fn a_small_session_keeps_states_coming_past_relevant() {
+        let (_rt, _server, addr) = serve();
+        let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+        let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+        wait_for(&a, |v| v.players.len() == 2);
+        let ib = wait_for(&b, |v| v.players.len() == 2).id.unwrap();
+        a.send_state(PlayerState { seq: 1, pos: [0.0, 0.0, 0.0], ..PlayerState::default() });
+        let far = server::RELEVANT + 30.0;
+        assert!(far < server::SMALL_RELEVANT);
+        b.send_state(PlayerState { seq: 1, pos: [far, 0.0, 0.0], ..PlayerState::default() });
+        wait_for(&a, |v| v.states.get(&ib).is_some_and(|s| s.0.seq == 1));
+        // Let both feeds be put in order with both places known.
+        std::thread::sleep(Duration::from_millis(300));
+        for seq in 2..=6 {
+            b.send_state(PlayerState { seq, pos: [far + seq as f32, 0.0, 0.0], ..PlayerState::default() });
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // Without the small session only one a second would come this far:
+        // the newest would still be the first.
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(a.view().states[&ib].0.seq, 6);
+    }
+
     /// player's own car and a shared vehicle, enforcing ownership and zones.
     #[test]
     fn radio_reaches_nearby_peers_and_enforces_ownership_and_zones() {
