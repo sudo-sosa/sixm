@@ -179,6 +179,7 @@ Stop moderation to disable these commands and other moderation tools.
 | `ambient` | `on` or `off` | Enable or disable game traffic and pedestrians. |
 | `traffic` | `0` to `1` | Change the free roam traffic cap until restart, e.g. `traffic 0.5`. Existing cars stay until the game removes them. |
 | `people` | `0` to `1` | Change the free roam pedestrian cap until restart. `world` shows both settings. `ambient off` overrides both. |
+| `leader` | none, `off`, or `player or full public key` | Show, clear or set who leads shared population groups until shutdown, and print the `population_leader` line for `server.toml`. |
 | `objects` | none | Show shared object IDs, kinds, models, owners and positions. |
 | `remove` | decimal object ID | Remove the matching shared object, not a player. Check `objects` first. |
 
