@@ -149,6 +149,10 @@ pub const IMPACT_WAIT: Duration = Duration::from_millis(25);
 /// A player gets the states of entities this near (m) them, and of no others
 /// (how often: [`crate::feed`]).
 pub const RELEVANT: f32 = 400.0;
+/// In a small session (see `feed::SMALL_SESSION`) players' states go this far
+/// (m): past the 450 m the games keep others shown (`puppets.rs` `SHOWN`), so
+/// one between 400 and 450 m no longer gets a state only once a second.
+pub const SMALL_RELEVANT: f32 = 500.0;
 /// Players farther than [`RELEVANT`] get a player's state this often all the same,
 /// so their games know where everyone is (`/tp`).
 pub const FAR_EVERY: Duration = Duration::from_secs(1);
@@ -662,10 +666,18 @@ impl Hub {
             .filter_map(|(&id, p)| Some((id, p.zone, p.pos?)))
             .collect();
         for (id, zone, at) in stale {
+            // At most `SMALL_SESSION` players in this zone: everything near
+            // comes at full rate (see `feed`).
+            let in_zone = self.peers.values().filter(|p| p.zone == zone).count();
+            let small = in_zone <= crate::feed::SMALL_SESSION;
+            if let Some(p) = self.peers.get_mut(&id) {
+                p.feed.set_small(small);
+            }
             let near = |pos: [f32; 3]| Some(dist(pos, at)).filter(|d| *d <= RELEVANT);
+            let reach = if small { SMALL_RELEVANT } else { RELEVANT };
             let players = self.peers.iter()
                 .filter(|(other, p)| **other != id && p.zone == zone)
-                .filter_map(|(&other, p)| Some((other, near(p.pos?)?)))
+                .filter_map(|(&other, p)| Some((other, Some(dist(p.pos?, at)).filter(|d| *d <= reach)?)))
                 .collect();
             let objects = self.objects.values()
                 .filter(|o| o.owner != id && self.zone_of(o.owner) == zone)
@@ -710,7 +722,11 @@ impl Hub {
             .filter_map(|(_, p)| {
                 // A car they ride in: all of it, always.
                 let riding = subscribed_passenger(vehicle, p.seat_parent, p.passenger_at);
-                let near = p.pos.is_none_or(|q| dist(q, at) <= RELEVANT);
+                let reach = match thing {
+                    Thing::Player(_) if p.feed.small() => SMALL_RELEVANT,
+                    _ => RELEVANT,
+                };
+                let near = p.pos.is_none_or(|q| dist(q, at) <= reach);
                 (riding || everyone || (near && p.feed.state(thing, changed, now))).then(|| p.out.clone())
             })
             .collect()
