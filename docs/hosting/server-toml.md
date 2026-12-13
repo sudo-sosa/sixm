@@ -31,6 +31,10 @@ without a file asks for visibility and name, then writes the setup.
 | `ambient` | boolean | true | true/false: game pedestrians and traffic. With `false`, parked cars already there are cleared too. | `false` |
 | `traffic` | number | 0.6 | Free roam traffic cap, 0 to 1 (`--traffic`). | `0.5` |
 | `people` | number | 1.0 | Free roam pedestrian cap, 0 to 1 (`--people`). Both caps need updated clients and servers. `ambient = false` overrides them. | `0.8` |
+| `population_join` | number | 400 | Nonnegative metres within which a player joins a group's shared population. Must not exceed `population_leave`. | `85` |
+| `population_leave` | number | 500 | Metres past which a grouped player returns to their own population, at least `population_join`. | `105` |
+| `population_leader` | string | `""` | Blank, or a full 64-hex-digit player public key that leads any population group they join except as a passenger. | `""` |
+| `own_peds` | boolean | false | true/false: disable population grouping so every player runs their own pedestrians and traffic, matching `--own-peds`. | `false` |
 | `resources` | string | `"resources"` | Resource directory path. A missing folder means no resources, including chat. | `"resources"` |
 | `update_resources` | boolean | true | true/false: a newer build updates the default resources it ships, except files you changed ([Updating a server](updates.md#the-default-resources)). false: it only adds missing files, as before. | `false` |
 | `key` | string | `"sixm-server.key"` | Server identity file path, created if missing. Keep it private and stable. | `"sixm-server.key"` |
