@@ -314,6 +314,9 @@ into the server (until it stops), or set `population_leader` in
 `server.toml` to the key that `leader` shows. They then lead any group they
 are in; away from the others, the group's earliest player does.
 
+`own_peds = true` turns this off: every game keeps its own people and
+traffic, and no one sees another's.
+
 ## 8. Versions
 
 A server and the games joining it must run the same sixm protocol. A game of

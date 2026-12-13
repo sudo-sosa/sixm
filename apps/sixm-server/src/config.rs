@@ -130,6 +130,7 @@ pub struct Config {
     population_join: Option<f32>,
     population_leave: Option<f32>,
     population_leader: Option<String>,
+    own_peds: Option<bool>,
     first_join: Option<bool>,
     welcome: Option<String>,
     name_filter: Option<bool>,
@@ -326,6 +327,7 @@ pub fn apply(args: &mut Args, given: &ArgMatches, c: Config) {
     take!(first_join);
     take!(population_join);
     take!(population_leave);
+    take!(own_peds);
     take!(introduce);
     take!(key);
     if let Some(w) = c.weather
@@ -654,6 +656,18 @@ mod tests {
         };
         assert_eq!(leader(TEMPLATE), None);
         assert_eq!(leader("population_leader = \"ab12\"").as_deref(), Some("ab12"));
+    }
+
+    #[test]
+    fn own_peds_follows_the_file_then_the_flag() {
+        let own = |line: &[&str], text: &str| {
+            let (mut a, m) = parse(line);
+            apply(&mut a, &m, toml::from_str(text).unwrap());
+            a.own_peds
+        };
+        assert!(!own(&["sixm-server"], TEMPLATE));
+        assert!(own(&["sixm-server"], "own_peds = true"));
+        assert!(own(&["sixm-server", "--own-peds"], "own_peds = false"), "the flag wins");
     }
 
     #[test]
