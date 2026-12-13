@@ -46,6 +46,8 @@ population_leave = 500
 # has it; `leader <player>` in the running server shows it). "": the group's
 # earliest player. Best the player with the strongest PC and line.
 population_leader = ""
+# true: no sharing at all; each game keeps its own people and traffic.
+own_peds = false
 
 # The folder of resources: what makes this server's game (chat is one).
 resources = "resources"
