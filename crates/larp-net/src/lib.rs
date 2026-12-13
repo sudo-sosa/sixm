@@ -1708,6 +1708,32 @@ mod tests {
     }
 
     /// Car radio datagrams reach nearby peers in the same zone for both a
+    /// In a small session a player between `RELEVANT` and the 450 m the games
+    /// keep others shown still gets every state, not one a second.
+    #[test]
+    fn a_small_session_keeps_states_coming_past_relevant() {
+        let (_rt, _server, addr) = serve();
+        let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+        let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+        wait_for(&a, |v| v.players.len() == 2);
+        let ib = wait_for(&b, |v| v.players.len() == 2).id.unwrap();
+        a.send_state(PlayerState { seq: 1, pos: [0.0, 0.0, 0.0], ..PlayerState::default() });
+        let far = server::RELEVANT + 30.0;
+        assert!(far < server::SMALL_RELEVANT);
+        b.send_state(PlayerState { seq: 1, pos: [far, 0.0, 0.0], ..PlayerState::default() });
+        wait_for(&a, |v| v.states.get(&ib).is_some_and(|s| s.0.seq == 1));
+        // Let both feeds be put in order with both places known.
+        std::thread::sleep(Duration::from_millis(300));
+        for seq in 2..=6 {
+            b.send_state(PlayerState { seq, pos: [far + seq as f32, 0.0, 0.0], ..PlayerState::default() });
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // Without the small session only one a second would come this far:
+        // the newest would still be the first.
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(a.view().states[&ib].0.seq, 6);
+    }
+
     /// player's own car and a shared vehicle, enforcing ownership and zones.
     #[test]
     fn radio_reaches_nearby_peers_and_enforces_ownership_and_zones() {
@@ -1792,5 +1818,69 @@ mod tests {
         assert!(!near.view().player_radios.contains_key(&ia), "passenger cannot publish player radio");
 
         drop((a, near, far, server));
+    }
+
+    #[test]
+    fn object_handoff_keeps_state_time_monotonic_for_observers() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(server::start(server::ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() }, |_| {})).unwrap();
+        let addr = server.addr.to_string();
+
+        let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+        let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+        let c = Client::connect(&addr, "carol", Identity::generate().unwrap()).unwrap();
+        let wait_id = |cl: &Client| wait_for(cl, |v| v.id.is_some()).id.unwrap();
+        let _ia = wait_id(&a);
+        let ib = wait_id(&b);
+        let _ic = wait_id(&c);
+
+        for (cl, x) in [(&a, 0.0), (&b, 5.0), (&c, 10.0)] {
+            cl.send_state(PlayerState { seq: 1, pos: [x, 0.0, 0.0], ..PlayerState::default() });
+        }
+        wait_for(&c, |v| v.players.len() >= 2);
+
+        a.spawn_object(ObjectKind::Vehicle, 0x3d45_e1e6_9ec0_9232, [0.0, 0.0, 0.0], 0.0);
+        let oid = wait_for(&a, |v| !v.objects.is_empty()).objects.keys().next().copied().unwrap();
+        wait_for(&b, |v| v.objects.contains_key(&oid));
+        wait_for(&c, |v| v.objects.contains_key(&oid));
+
+        for i in 1..=6u32 {
+            a.send_object_state(oid, PlayerState {
+                seq: i,
+                time: 900_000 + i * 50,
+                pos: [i as f32 * 2.0, 0.0, 0.0],
+                vehicle: 0x3d45_e1e6_9ec0_9232,
+                ..PlayerState::default()
+            });
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        wait_for(&c, |v| v.object_history.get(&oid).is_some_and(|h| !h.is_empty()));
+
+        a.close();
+        wait_for(&b, |v| v.objects.get(&oid).is_some_and(|o| o.owner == ib));
+
+        for i in 1..=6u32 {
+            b.send_object_state(oid, PlayerState {
+                seq: i,
+                time: 10_000 + i * 50,
+                pos: [20.0 + i as f32 * 2.0, 0.0, 0.0],
+                vehicle: 0x3d45_e1e6_9ec0_9232,
+                ..PlayerState::default()
+            });
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut view = wait_for(&c, |v| {
+            v.object_history.get(&oid).is_some_and(|h| {
+                h.iter().any(|(s, _)| s.pos[0] < 20.0) && h.iter().any(|(s, _)| s.pos[0] >= 22.0)
+            })
+        });
+        let history = view.object_history.get_mut(&oid).unwrap();
+        assert!(history.len() >= 2, "expected states from both owners: {history:?}");
+        for w in history.make_contiguous().windows(2) {
+            let dt = w[1].0.time.wrapping_sub(w[0].0.time);
+            assert!(dt > 0 && dt < 5_000, "clock jumped across handoff: {} -> {}", w[0].0.time, w[1].0.time);
+        }
+
+        drop((b, c, server));
     }
 }
