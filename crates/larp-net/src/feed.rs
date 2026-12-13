@@ -37,6 +37,18 @@ pub const STATE_MIDDLE: f32 = 150.0;
 /// times a second.
 const STATE_FULL: [usize; 2] = [20, 40];
 
+/// A session of at most this many players is small: every player's state
+/// comes each time at any distance, and every other player's body pose each
+/// time within [`POSE_FAR`] and every other time out to [`SMALL_POSE_FAR`].
+/// Six players' feeds cost each game about a megabit (2026-12-13), and
+/// thinning them out is what let far players run dry of states and jump.
+pub const SMALL_SESSION: usize = 6;
+/// How far (m) players' poses come in a small session.
+pub const SMALL_POSE_FAR: f32 = 300.0;
+/// In a small session the states of other things (cars, people) come each
+/// time within this (m), instead of [`STATE_NEAR`].
+pub const SMALL_STATE_NEAR: f32 = STATE_MIDDLE;
+
 /// Poses come ~45 ms apart and states 50: a little under twice and three
 /// times that, so one that came early is not put off another turn.
 const EACH: Duration = Duration::ZERO;
@@ -64,6 +76,8 @@ struct Slot {
 pub struct Feed {
     slots: HashMap<Thing, Slot>,
     ranked: Option<Instant>,
+    /// In a session of at most [`SMALL_SESSION`] players.
+    small: bool,
 }
 
 /// Whether one may go now; notes it if so.
@@ -98,7 +112,44 @@ fn state_apart(rank: usize, d: f32, full: usize) -> Duration {
     }
 }
 
+/// A player's pose and state spacing in a small session: states each time,
+/// poses each time within [`POSE_FAR`] and every other time out to
+/// [`SMALL_POSE_FAR`].
+fn small_player(d: f32) -> (Option<Duration>, Duration) {
+    let pose = if d <= POSE_FAR {
+        Some(EACH)
+    } else if d <= SMALL_POSE_FAR {
+        Some(POSE_OTHER)
+    } else {
+        None
+    };
+    (pose, EACH)
+}
+
+/// Another thing's state spacing in a small session.
+fn small_object_state(d: f32) -> Duration {
+    if d > SMALL_STATE_NEAR {
+        STATE_OTHER
+    } else {
+        EACH
+    }
+}
+
 impl Feed {
+    /// Whether this player is in a small session (at most [`SMALL_SESSION`]
+    /// players); it counts from the next time things are put in order.
+    pub fn set_small(&mut self, small: bool) {
+        if self.small != small {
+            self.small = small;
+            self.ranked = None;
+        }
+    }
+
+    /// Whether this player is in a small session.
+    pub fn small(&self) -> bool {
+        self.small
+    }
+
     pub fn stale(&self, now: Instant) -> bool {
         self.ranked.is_none_or(|t| now.saturating_duration_since(t) >= RANK_EVERY)
     }
@@ -122,10 +173,16 @@ impl Feed {
             self.slots.insert(thing, Slot { pose, state, pose_sent, state_sent });
         };
         let crowd = players.iter().filter(|(_, d)| *d <= POSE_MIDDLE).count();
+        let small = self.small;
         for (rank, (id, d)) in players.into_iter().enumerate() {
             let was = old.remove(&Thing::Player(id));
-            let pose = posed(was.as_ref(), rank, d, [POSE_FULL, POSE_HALF, POSE_THIRD]);
-            put(Thing::Player(id), was, pose, state_apart(rank, d, STATE_FULL[0]));
+            let (pose, state) = if small {
+                small_player(d)
+            } else {
+                let pose = posed(was.as_ref(), rank, d, [POSE_FULL, POSE_HALF, POSE_THIRD]);
+                (pose, state_apart(rank, d, STATE_FULL[0]))
+            };
+            put(Thing::Player(id), was, pose, state);
         }
         let mut bodies = crowd / 2;
         for (rank, (id, d, body)) in objects.into_iter().enumerate() {
@@ -136,14 +193,18 @@ impl Feed {
             } else {
                 None
             };
-            put(Thing::Object(id), was, pose, state_apart(rank, d, STATE_FULL[1]));
+            let state =
+                if small { small_object_state(d) } else { state_apart(rank, d, STATE_FULL[1]) };
+            put(Thing::Object(id), was, pose, state);
         }
     }
 
     /// Whether a body pose of `thing`, `d` m off (`None`: not known yet),
     /// goes to this player now.
     pub fn pose(&mut self, thing: Thing, d: Option<f32>, now: Instant) -> bool {
-        if d.is_some_and(|d| d > POSE_FAR) {
+        let player = matches!(thing, Thing::Player(_));
+        let far = if self.small && player { SMALL_POSE_FAR } else { POSE_FAR };
+        if d.is_some_and(|d| d > far) {
             return false;
         }
         // Not in order yet: seldom, until it is.
@@ -239,6 +300,75 @@ mod tests {
         assert!(!feed.pose(Thing::Player(101), Some(5.0), now));
         feed.rank(now, row(5.1), Vec::new());
         assert!(feed.pose(Thing::Player(100), Some(5.1), now + Duration::from_secs(1)));
+    }
+
+    /// The same in a small session.
+    fn ten_seconds_small(players: u32, apart: f32) -> Vec<(usize, usize)> {
+        let (mut feed, start) = (Feed::default(), Instant::now());
+        feed.set_small(true);
+        let mut got = vec![(0, 0); players as usize];
+        for ms in (0..10_000).step_by(5) {
+            let now = start + Duration::from_millis(ms);
+            if feed.stale(now) {
+                feed.rank(now, (0..players).map(|i| (i, i as f32 * apart)).collect(), Vec::new());
+            }
+            for i in 0..players {
+                let d = i as f32 * apart;
+                if ms % 45 == 0 && feed.pose(Thing::Player(i), Some(d), now) {
+                    got[i as usize].0 += 1;
+                }
+                if ms % 50 == 0 && feed.state(Thing::Player(i), false, now) {
+                    got[i as usize].1 += 1;
+                }
+            }
+        }
+        got
+    }
+
+    #[test]
+    fn a_small_session_sends_every_state_at_any_distance() {
+        // Five others, 100 m apart: 0, 100, 200, 300 and 400 m off.
+        let got = ten_seconds_small(SMALL_SESSION as u32 - 1, 100.0);
+        assert!(got.iter().all(|g| g.1 == 200), "{got:?}");
+        // Poses: each time within 150 m, every other time out to 300 m, none beyond.
+        assert_eq!(got[0].0, 223);
+        assert_eq!(got[1].0, 223);
+        assert!((105..=115).contains(&got[2].0), "{}", got[2].0);
+        assert!((105..=115).contains(&got[3].0), "{}", got[3].0);
+        assert_eq!(got[4].0, 0);
+    }
+
+    #[test]
+    fn a_small_session_no_longer_thins_out_far_states() {
+        // What let far players run dry: beyond 150 m only every third state.
+        let big = ten_seconds(3, 100.0);
+        let small = ten_seconds_small(3, 100.0);
+        assert!(big[2].1 < 75, "{}", big[2].1);
+        assert_eq!(small[2].1, 200);
+    }
+
+    #[test]
+    fn a_small_session_sends_things_each_time_a_little_farther() {
+        let (mut feed, now) = (Feed::default(), Instant::now());
+        feed.set_small(true);
+        feed.rank(now, Vec::new(), vec![(1, 100.0, false), (2, 200.0, false)]);
+        let later = now + Duration::from_millis(50);
+        assert!(feed.state(Thing::Object(1), false, now));
+        assert!(feed.state(Thing::Object(1), false, later));
+        assert!(feed.state(Thing::Object(2), false, now));
+        assert!(!feed.state(Thing::Object(2), false, later));
+    }
+
+    #[test]
+    fn turning_small_on_or_off_puts_things_in_order_again() {
+        let (mut feed, now) = (Feed::default(), Instant::now());
+        feed.rank(now, vec![(1, 300.0)], Vec::new());
+        assert!(!feed.stale(now));
+        feed.set_small(true);
+        assert!(feed.stale(now));
+        feed.rank(now, vec![(1, 300.0)], Vec::new());
+        feed.set_small(true);
+        assert!(!feed.stale(now));
     }
 
     #[test]
