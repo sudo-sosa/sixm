@@ -44,6 +44,7 @@ scripts; running client scripts get the next chance, then the server.
 | `/bring` | `#id` | **Admin:** invite a non-admin over. Use only on trusted hosts: scripts can accept for you. |
 | `/acceptbring` | `#id code` | Accept the exact invitation in chat. Travel on foot or as a solo driver. |
 | `/zone` | `[#id] [number]` | **Admin:** show your zone or move yourself or a player by number (0–999). Main is 0; 1 is reserved for story players, who cannot switch to other zones here. |
+| `/session` | `[list/create/join/leave/invite/kick/spot/tp/pvp/traffic/count]` | Create or join an isolated small session up to 6 players (`coop`, `meet`, `cruise`, `pvp`) with optional PIN, damage protection, traffic switch, meetup teleport and countdown. |
 | `/tp` | nothing, `#id`, `name`, `@p` or `@r` | Nothing: go to your waypoint on the pause map (see [map marker and meeting friends](#map-marker-and-meeting-friends)). Otherwise teleport near a visible player: `@p` is the nearest, `@r` anyone. A server can turn either off. |
 | `/tp` | `who to` | **Admin:** request moves without consent. Both values must be explicit: `#id`, `@p` (nearest, possibly yourself), `@r` (random other player), `@a` (group, first only) or `@s` (you, second only). Examples: `/tp #2 #4`, `/tp @a @s`. Names and `/tp player #5` remain visits. Admins aren't moved; both must be alive in main free roam. |
 | `/move` | `who to` | **Admin:** the same as `/tp who to`, which runs it. |
