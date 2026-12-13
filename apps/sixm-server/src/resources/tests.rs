@@ -577,3 +577,129 @@ fn traffic_resource_turns_sharing_off_when_stopped_and_on_when_started() {
     a.close();
     b.close();
 }
+
+#[test]
+fn special_sessions_isolate_zones_guard_pins_veto_impacts_and_teleport() {
+    use larp_net::{Impact, ImpactKind};
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 10, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = log.clone();
+    let resources = Resources::start(&server, shipped(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let addr = server.addr.to_string();
+
+    let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+    let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+    let c = Client::connect(&addr, "carol", Identity::generate().unwrap()).unwrap();
+    wait(&a, 450);
+    let ia = a.view().id.unwrap();
+    let ib = b.view().id.unwrap();
+    for (cl, x) in [(&a, 120.0), (&b, 122.0), (&c, 124.0)] {
+        cl.send_state(PlayerState { seq: 1, pos: [x, -45.0, 15.0], ..PlayerState::default() });
+    }
+    wait(&a, 300);
+    let _ = c.events();
+    let _ = a.events();
+    let _ = b.events();
+
+    a.command("session create meet 4321");
+    let ea = wait(&a, 400);
+    let ec = wait(&c, 100);
+    let z = server.zone(ia).unwrap();
+    assert!(z >= 2000, "expected isolated session zone >= 2000, got {z}");
+    assert!(ea.iter().any(|e| matches!(e, Event::Script { name, args } if name == "sixm:traffic" && args == &[json!(false)])));
+    assert!(ec.iter().any(|e| matches!(e, Event::Left(id) if *id == ia)), "zone 0 peer should see session creator leave");
+
+    b.command("session join 1 9999");
+    wait(&b, 350);
+    assert_eq!(server.zone(ib), Some(0), "wrong PIN must not enter session");
+
+    a.command("session invite bob");
+    wait(&a, 250);
+    b.command("session join 1");
+    let eb = wait(&b, 400);
+    assert_eq!(server.zone(ib), Some(z), "invited player should join without PIN");
+    assert!(eb.iter().any(|e| matches!(e, Event::Script { name, args } if name == "sixm:traffic" && args == &[json!(false)])));
+
+    a.impact(Impact::hit(ib, ImpactKind::Bullet, 25, 0, [122.0, -45.0, 15.0]));
+    let hits_off: Vec<_> = wait(&b, 300).into_iter().filter(|e| matches!(e, Event::Impact { .. })).collect();
+    assert!(hits_off.is_empty(), "meet session must veto impacts while pvp is off: {hits_off:?}");
+
+    a.command("session pvp on");
+    wait(&b, 250);
+    a.impact(Impact::hit(ib, ImpactKind::Bullet, 25, 0, [122.0, -45.0, 15.0]));
+    let hits_on: Vec<_> = wait(&b, 350).into_iter().filter(|e| matches!(e, Event::Impact { .. })).collect();
+    assert_eq!(hits_on.len(), 1, "expected impact after /session pvp on");
+
+    b.command("session tp");
+    let eb = wait(&b, 350);
+    let tp_args = eb.iter().find_map(|e| match e {
+        Event::Script { name, args } if name == "sessions:tp" => Some(args.clone()),
+        _ => None,
+    }).expect("sessions:tp event");
+    assert_eq!(
+        tp_args.iter().filter_map(Json::as_f64).collect::<Vec<_>>(),
+        vec![120.0, -45.0, 15.0]
+    );
+
+    // Exercise sessions/client.luau in a VM with stubbed teleport and ui APIs.
+    let vm = Vm::new("sessions", Limits::CLIENT, |l| eprintln!("{l}")).unwrap();
+    let teleported: Rc<RefCell<Vec<(f64, f64, f64)>>> = Default::default();
+    let notified: Rc<RefCell<Vec<String>>> = Default::default();
+    let tp = teleported.clone();
+    vm.function("teleport", "busy", |_, ()| Ok(false)).unwrap();
+    vm.function("teleport", "to", move |_, (x, y, z): (f64, f64, f64)| {
+        tp.borrow_mut().push((x, y, z));
+        Ok(())
+    }).unwrap();
+    let n = notified.clone();
+    vm.function("ui", "notify", move |_, (text, _ms): (String, Option<u32>)| {
+        n.borrow_mut().push(text);
+        Ok(())
+    }).unwrap();
+    vm.load("client.luau", &std::fs::read_to_string(shipped().join("sessions/client.luau")).unwrap()).unwrap();
+    for e in vm.fire_net("sessions:tp", None, &tp_args) {
+        panic!("client.luau error: {e}");
+    }
+    assert_eq!(*teleported.borrow(), vec![(120.0, -45.0, 15.0)]);
+    assert_eq!(notified.borrow().len(), 1);
+
+    // Enforce the 6-player small-session cap: 4 more join (total 6), 7th is refused.
+    let mut extras = Vec::new();
+    for name in ["dave", "erin", "frank", "grace"] {
+        let cl = Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        wait(&cl, 250);
+        cl.command("session join 1 4321");
+        wait(&cl, 250);
+        let id = cl.view().id.unwrap();
+        extras.push((cl, id));
+    }
+    for (_, id) in &extras {
+        assert_eq!(server.zone(*id), Some(z), "players up to 6 should enter session");
+    }
+    let seventh = Client::connect(&addr, "heidi", Identity::generate().unwrap()).unwrap();
+    wait(&seventh, 300);
+    let i7 = seventh.view().id.unwrap();
+    seventh.command("session join 1 4321");
+    wait(&seventh, 300);
+    assert_eq!(server.zone(i7), Some(0), "7th player must be refused to keep small-session cap");
+
+    a.command("session leave");
+    let ea = wait(&a, 350);
+    assert_eq!(server.zone(ia), Some(0));
+    assert!(ea.iter().any(|e| matches!(e, Event::Script { name, args } if name == "sixm:traffic" && args == &[json!(true)])));
+
+    let errors: Vec<_> = log.lock().unwrap().iter().filter(|l| l.contains("error")).cloned().collect();
+    assert!(errors.is_empty(), "unexpected resource errors: {errors:?}");
+
+    a.close();
+    b.close();
+    c.close();
+    seventh.close();
+    for (cl, _) in extras {
+        cl.close();
+    }
+    drop(resources);
+}
