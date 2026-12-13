@@ -129,6 +129,7 @@ both while stopped and restart. Losing **both** looks like a fresh open server.
 | `time` | `HH:MM` | Set the clock to 00:00–23:59, resetting seconds. |
 | `weather` | none; `cycle`; or optional `instant` followed by a name, `0x` hash or `none` | Report the weather cycle, resume it, or stop it and request a fixed type or local weather. A normal change may wait for the current blend. Use `weather instant rain` for an immediate change. |
 | `ambient` | `on` or `off` | Enable or disable game traffic and pedestrians. |
+| `leader` | none, `off`, or `player or full public key` | Show, clear or set who leads shared population groups until shutdown, and print the `population_leader` line for `server.toml`. |
 | `objects` | none | Show shared object IDs, kinds, models, owners and positions. |
 | `remove` | decimal object ID | Remove the matching shared object, not a player. Check `objects` first. |
 
