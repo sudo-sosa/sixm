@@ -186,6 +186,17 @@ fn no_observer(at: Vector3, positions: impl Iterator<Item = ([f32; 3], Duration)
 /// mod left.
 static HELD: Mutex<Option<(bool, bool)>> = Mutex::new(None);
 
+/// Persistent population caps `(people_held, traffic_held)` to write:
+/// in free roam with `world.ambient == false`, hold both at 0.0 so a missed
+/// per-frame multiplier cannot leak births; otherwise follow follower lanes.
+fn held_population_caps(story: bool, ambient: Option<bool>, lanes: [bool; 3]) -> (bool, bool) {
+    if !story && ambient == Some(false) {
+        (true, true)
+    } else {
+        (lanes[FOOT], lanes[MOVING] || lanes[PARKED])
+    }
+}
+
 /// Keeps the game from making its own people or traffic where another
 /// player's world is shown instead ([`world::ambient_caps`]), and gives them
 /// back the moment it is not. The per-frame densities stay as well: they
@@ -517,9 +528,11 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     let Some(player) = game::player_ped(m) else { return };
     let Some(here) = game::coords(m, player) else { return };
     crate::parked::note_used(m, player);
+    let story = crate::story::active(m);
+    let world_ambient = view.world_now().map(|w| w.ambient);
     // The server groups players near enough to see each other's world; alone
     // (or where it keeps worlds apart) ours is left as it is.
-    let together = view.population_leader.is_some() || view.population_followers > 0;
+    let together = !story && world_ambient != Some(false) && (view.population_leader.is_some() || view.population_followers > 0);
     let now = Instant::now();
     let mut players: Vec<(u32, [f32; 3])> = view.states.iter()
         .filter(|(id, (_, at))| **id != me && now.saturating_duration_since(*at) <= OBSERVER_GRACE)
@@ -527,7 +540,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         .collect();
     players.push((me, [here.x, here.y, here.z]));
     let assigned = view.population_leader.filter(|_| {
-        clearing() && !crate::story::active(m) && view.world_now().is_some_and(|w| w.ambient)
+        clearing() && !story && world_ambient == Some(true)
     });
     let source_pose = assigned.and_then(|id| view.states.get(&id)).map(|(state, received)| {
         let [x, y, z] = state.pos;
@@ -549,7 +562,8 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     if lanes[FOOT] { world::ambient_ped_density(m, 0.0); }
     if lanes[MOVING] { world::ambient_moving_density(m, 0.0); }
     if lanes[PARKED] { world::ambient_parked_density(m, 0.0); }
-    hold_population(m, lanes[FOOT], lanes[MOVING] || lanes[PARKED]);
+    let (hold_people, hold_traffic) = held_population_caps(story, world_ambient, lanes);
+    hold_population(m, hold_people, hold_traffic);
 
     // Our objects: shares answered, NPCs handed to us, and what went.
     let ours: Vec<(u32, u32)> = view.objects.values().filter(|o| o.kind == ObjectKind::Ped && o.owner == me).map(|o| (o.id, o.tag)).collect();
@@ -981,5 +995,14 @@ mod tests {
         // Near nobody: the nearest.
         assert_eq!(authority(&two, [900.0, 0.0, 0.0]), Some(2));
         assert_eq!(authority(&two, [-900.0, 0.0, 0.0]), Some(1));
+    }
+
+    #[test]
+    fn ambient_off_holds_persistent_population_caps_in_free_roam() {
+        assert_eq!(held_population_caps(false, Some(false), [false, false, false]), (true, true));
+        assert_eq!(held_population_caps(true, Some(false), [false, false, false]), (false, false));
+        assert_eq!(held_population_caps(false, Some(true), [false, false, false]), (false, false));
+        assert_eq!(held_population_caps(false, Some(true), [true, false, false]), (true, false));
+        assert_eq!(held_population_caps(false, None, [false, true, false]), (false, true));
     }
 }
