@@ -44,6 +44,10 @@ people = 1.0       # free roam: 0 stops new pedestrians, 1 is normal
 # that keeps together: try 85 and 105 (farther apart, each has its own).
 population_join = 400
 population_leave = 500
+# Who runs it, in any group they are in: a player's whole key (as admins.txt
+# has it; `leader <player>` in the running server shows it). "": the group's
+# earliest player. Best the player with the strongest PC and line.
+population_leader = ""
 
 # The folder of resources: what makes this server's game (chat is one).
 resources = "resources"
