@@ -36,6 +36,15 @@ ambient = true     # the game's people and traffic
 traffic = 0.6      # free roam: 0 stops new traffic, 1 is normal
 people = 1.0       # free roam: 0 stops new pedestrians, 1 is normal
 
+# Players near each other see one set of people and traffic, run by one of
+# them: a player joins it within population_join metres of that player and
+# runs their own again past population_leave. A joined game holds its own
+# traffic back only within 85 m of that player (105 m once it has), so
+# farther apart both games run theirs and cars can show twice. A small group
+# that keeps together: try 85 and 105 (farther apart, each has its own).
+population_join = 400
+population_leave = 500
+
 # The folder of resources: what makes this server's game (chat is one).
 resources = "resources"
 # A newer build updates the default resources it ships, except files you
