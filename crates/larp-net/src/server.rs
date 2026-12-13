@@ -419,6 +419,9 @@ struct Hub {
     /// Every player runs their own people: no one is told to show another's.
     own_peds: bool,
     population_range: PopulationRange,
+    /// The player (by key) who runs the population of the group they are in,
+    /// rather than its earliest player.
+    population_leader: Option<String>,
     next_id: u32,
     /// Each player's id, by key, for as long as the server runs: a player
     /// who comes back (a game reloaded, crashed or lost its network) gets
@@ -836,6 +839,18 @@ impl Server {
         hub(&self.hub).own_peds = own;
     }
 
+    /// The player (their key) who runs the people and traffic of the group
+    /// they are in; `None`, each group's earliest player.
+    pub fn set_population_leader(&self, key: Option<String>) {
+        let key = key.map(|k| k.trim().to_ascii_lowercase()).filter(|k| !k.is_empty());
+        hub(&self.hub).population_leader = key;
+    }
+
+    /// Who [`Server::set_population_leader`] chose.
+    pub fn population_leader(&self) -> Option<String> {
+        hub(&self.hub).population_leader.clone()
+    }
+
     /// The world now, its clock run on.
     pub fn world(&self) -> World {
         hub(&self.hub).world_now()
@@ -1161,6 +1176,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         object_window: ObjectWindow::default(),
         own_peds: false,
         population_range: options.population_range,
+        population_leader: None,
         next_id: 1,
         ids: std::collections::HashMap::new(),
         zones: std::collections::HashMap::new(),
@@ -1236,9 +1252,10 @@ async fn keep(shared: Shared, log: Log) {
             let zones: std::collections::BTreeSet<u32> = h.peers.values().map(|p| p.zone).collect();
             // No groups: every leader None, no followers.
             let zones = if h.own_peds { Default::default() } else { zones };
+            let first = h.population_leader.as_ref().and_then(|k| h.ids.get(k)).copied();
             for zone in zones {
                 let there: Vec<(u32, [f32; 3])> = at.iter().copied().filter(|(id, _)| h.zone_of(*id) == zone).collect();
-                now.extend(populations_set(&there, &before, &riding, h.population_range));
+                now.extend(populations_set(&there, &before, &riding, h.population_range, first));
             }
             let mut told = Vec::new();
             for (id, p) in h.peers.iter_mut() {
@@ -1388,19 +1405,23 @@ pub fn rides(cars: &[RideCar]) -> BTreeMap<u32, u32> {
 /// joined first used to lead, and the shared car then met traffic on the
 /// passenger's screen that its driver never had (2026-12-11).
 pub fn populations_riding(at: &[(u32, [f32; 3])], before: &BTreeMap<u32, Option<u32>>, rides: &BTreeMap<u32, u32>) -> BTreeMap<u32, Option<u32>> {
-    populations_set(at, before, rides, PopulationRange::default())
+    populations_set(at, before, rides, PopulationRange::default(), None)
 }
 
-/// [`populations_riding`] with the server's own [`PopulationRange`].
+/// [`populations_riding`] with the server's own [`PopulationRange`], and
+/// `first` (the host's choice, if any) leading the group they are in, before
+/// the earliest player. A passenger is no leader: they show their driver's.
 pub fn populations_set(
     at: &[(u32, [f32; 3])],
     before: &BTreeMap<u32, Option<u32>>,
     rides: &BTreeMap<u32, u32>,
     range: PopulationRange,
+    first: Option<u32>,
 ) -> BTreeMap<u32, Option<u32>> {
     let here = |id: &u32| at.iter().any(|(p, _)| p == id);
     let riding = |id: &u32| rides.get(id).is_some_and(here);
-    let mut out = populations_of(&at.iter().copied().filter(|(id, _)| !riding(id)).collect::<Vec<_>>(), before, range);
+    let alone: Vec<_> = at.iter().copied().filter(|(id, _)| !riding(id)).collect();
+    let mut out = populations_of(&alone, before, range, first);
     for (id, _) in at.iter().filter(|(id, _)| riding(id)) {
         let driver = rides[id];
         out.insert(*id, Some(out.get(&driver).copied().flatten().unwrap_or(driver)));
@@ -1408,9 +1429,15 @@ pub fn populations_set(
     out
 }
 
-fn populations_of(at: &[(u32, [f32; 3])], before: &BTreeMap<u32, Option<u32>>, range: PopulationRange) -> BTreeMap<u32, Option<u32>> {
+fn populations_of(
+    at: &[(u32, [f32; 3])],
+    before: &BTreeMap<u32, Option<u32>>,
+    range: PopulationRange,
+    first: Option<u32>,
+) -> BTreeMap<u32, Option<u32>> {
     let mut sorted = at.to_vec();
-    sorted.sort_by_key(|(id, _)| *id);
+    // `first` first: they lead any group they are in, at once.
+    sorted.sort_by_key(|(id, _)| (Some(*id) != first, *id));
     let mut leaders: Vec<(u32, [f32; 3])> = Vec::new();
     let mut out = BTreeMap::new();
     for (id, pos) in sorted {
