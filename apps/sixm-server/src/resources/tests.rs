@@ -631,3 +631,44 @@ fn equipment_categories_are_navigation_not_grants() {
     assert!(vm.fire_net("weapons:pick", Some(7), &[json!("fishing-rod")]).is_empty());
     assert_eq!(vm.eval("return grants").unwrap(), json!(1));
 }
+
+#[test]
+fn traffic_resource_turns_sharing_off_when_stopped_and_on_when_started() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = log.clone();
+    let resources = Resources::start(&server, shipped(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let addr = server.addr.to_string();
+
+    let traffic_of = |events: &[Event]| -> Vec<bool> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Script { name, args } if name == "sixm:traffic" => args.first().and_then(|v| v.as_bool()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+    wait(&a, 400);
+    a.emit("sixm:mode", vec![json!(false)]);
+    assert_eq!(traffic_of(&wait(&a, 400)), vec![true]);
+
+    resources.console("stop traffic");
+    assert_eq!(traffic_of(&wait(&a, 400)), vec![false]);
+
+    let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+    wait(&b, 400);
+    b.emit("sixm:mode", vec![json!(false)]);
+    assert_eq!(traffic_of(&wait(&b, 400)), vec![false]);
+
+    resources.console("start traffic");
+    assert_eq!(traffic_of(&wait(&a, 400)), vec![true]);
+    assert_eq!(traffic_of(&wait(&b, 400)), vec![true]);
+
+    a.close();
+    b.close();
+}
