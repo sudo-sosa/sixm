@@ -90,6 +90,8 @@ pub struct Config {
     minute_ms: Option<u32>,
     weather: Option<String>,
     ambient: Option<bool>,
+    population_join: Option<f32>,
+    population_leave: Option<f32>,
     first_join: Option<bool>,
     resources: Option<String>,
     key: Option<String>,
@@ -141,6 +143,8 @@ pub fn apply(args: &mut Args, given: &ArgMatches, c: Config) {
     take!(minute_ms);
     take!(resources);
     take!(first_join);
+    take!(population_join);
+    take!(population_leave);
     take!(introduce);
     take!(key);
     if let Some(w) = c.weather
@@ -333,6 +337,21 @@ mod tests {
         assert_eq!(settings(&["sixm-server", "--min-build", "0", "--old-builds", "warn"], file), (0, OldBuilds::Warn));
         assert!(toml::from_str::<Config>("old_builds = \"block\"").is_err());
         assert!(toml::from_str::<Config>("min_build = -1").is_err());
+    }
+
+    #[test]
+    fn population_range_follows_the_file_then_flags() {
+        let range = |line: &[&str], text: &str| {
+            let (mut a, m) = parse(line);
+            apply(&mut a, &m, toml::from_str(text).unwrap());
+            (a.population_join, a.population_leave)
+        };
+        let server = ["sixm-server"];
+        assert_eq!(range(&server, ""), (400.0, 500.0));
+        assert_eq!(range(&server, TEMPLATE), (400.0, 500.0));
+        assert_eq!(range(&server, "population_join = 85\npopulation_leave = 105.5"), (85.0, 105.5));
+        let flag = ["sixm-server", "--population-join", "60"];
+        assert_eq!(range(&flag, "population_join = 85"), (60.0, 500.0));
     }
 
     #[test]
