@@ -28,6 +28,7 @@ scripts; running client scripts get the next chance, then the server.
 | `/players` | none | List names and IDs across zones; nonzero zones are marked. |
 | `/roster` | none | Toggle the session player list. |
 | `/zone` | `[number]` | Show or change zone (0–999). Main is 0; 1 is reserved for story players, who cannot switch to other zones here. |
+| `/session` | `[list/create/join/leave/invite/kick/spot/tp/pvp/traffic/count]` | Create or join an isolated small session up to 6 players (`coop`, `meet`, `cruise`, `pvp`) with optional PIN, damage protection, traffic switch, meetup teleport and countdown. |
 | `/tp` | `#id` or `name` | Teleport near a visible player. |
 | `/blips` | `[on/off/status]` | Toggle, set or check local player radar markers. |
 | `/car` | `[model]` | Request a shared car. Default `tulip` or use a nonzero hex model hash (up to 16 digits). One per player; wait three seconds between requests. |
