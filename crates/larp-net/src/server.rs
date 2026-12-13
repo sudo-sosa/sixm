@@ -393,25 +393,38 @@ impl ObjectWindow {
     }
 }
 
-/// Per-object output numbering survives owner changes. Input numbering belongs
-/// to the sender's connection, not to the vehicle/ped and not to this server.
+/// Per-object output numbering and timeline survive owner changes. Input
+/// numbering and `time` belong to the sender's connection, not to the
+/// vehicle/ped and not to this server.
 #[derive(Default)]
 struct ObjectRelay {
     source: Option<(u32, usize, u32)>,
     output: u32,
+    time_offset: u32,
+    last_time: Option<u32>,
     updated: Option<Instant>,
     said: Option<Said>,
 }
 impl ObjectRelay {
-    fn accept(&mut self, owner: u32, connection: usize, seq: u32) -> Option<u32> {
+    fn accept(&mut self, owner: u32, connection: usize, seq: u32, raw_time: u32, now: Instant) -> Option<(u32, u32)> {
         if let Some((who, conn, last)) = self.source {
             let step = seq.wrapping_sub(last);
-            if (who, conn) == (owner, connection) && (step == 0 || step >= (1 << 31)) { return None; }
+            if (who, conn) == (owner, connection) {
+                if step == 0 || step >= (1 << 31) {
+                    return None;
+                }
+            } else if let (Some(prev_time), Some(prev_at)) = (self.last_time, self.updated) {
+                let elapsed_ms = (now.saturating_duration_since(prev_at).as_millis().min(60_000) as u32).max(1);
+                let target = prev_time.wrapping_add(elapsed_ms);
+                self.time_offset = target.wrapping_sub(raw_time);
+            }
         }
+        let out_time = raw_time.wrapping_add(self.time_offset);
         self.source = Some((owner, connection, seq));
-        self.updated = Some(Instant::now());
+        self.updated = Some(now);
+        self.last_time = Some(out_time);
         self.output = self.output.wrapping_add(1);
-        Some(self.output)
+        Some((self.output, out_time))
     }
 }
 
@@ -2283,8 +2296,9 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
                             if !h.peers.get(&id).is_some_and(|p| p.conn.stable_id() == connection)
                                 || !h.objects.get(&oid).is_some_and(|o| o.owner == id && (o.street.is_none() || (state.vehicle==o.model && state.pos.iter().all(|v|v.is_finite()) && state.heading.is_finite()))) {
                                 None
-                            } else if let Some(seq) = h.object_relays.entry(oid).or_default().accept(id, connection, state.seq) {
+                            } else if let Some((seq, time)) = h.object_relays.entry(oid).or_default().accept(id, connection, state.seq, state.time, Instant::now()) {
                                 state.seq = seq;
+                                state.time = time;
                                 let o = h.objects.get_mut(&oid).expect("registered object");
                                 o.pos = state.pos;
                                 o.heading = state.heading;
@@ -2513,5 +2527,31 @@ mod object_window_tests {
         bump(&mut pair, ObjectKind::Ped);
         bump(&mut pair, ObjectKind::Vehicle);
         assert_eq!(pair, [u64::MAX, 1]);
+    }
+
+    #[test]
+    fn object_relay_rebases_time_across_owner_changes_and_keeps_cadence() {
+        let mut relay = ObjectRelay::default();
+        let t0 = Instant::now();
+        assert_eq!(relay.accept(1, 10, 1, 900_000, t0), Some((1, 900_000)));
+        assert_eq!(relay.accept(1, 10, 1, 900_050, t0), None);
+        assert_eq!(
+            relay.accept(1, 10, 2, 900_050, t0 + Duration::from_millis(50)),
+            Some((2, 900_050))
+        );
+
+        let t_handoff = t0 + Duration::from_millis(110);
+        assert_eq!(relay.accept(2, 20, 1, 12_000, t_handoff), Some((3, 900_110)));
+        assert_eq!(
+            relay.accept(2, 20, 2, 12_050, t_handoff + Duration::from_millis(50)),
+            Some((4, 900_160))
+        );
+
+        let t_handoff_2 = t_handoff + Duration::from_millis(95);
+        assert_eq!(relay.accept(3, 30, 1, 5_000_000, t_handoff_2), Some((5, 900_205)));
+        assert_eq!(
+            relay.accept(3, 30, 2, 5_000_050, t_handoff_2 + Duration::from_millis(50)),
+            Some((6, 900_255))
+        );
     }
 }
