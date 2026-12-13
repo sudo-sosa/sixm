@@ -2277,65 +2277,41 @@ mod tests {
 
     #[test]
     fn object_handoff_keeps_state_time_monotonic_for_observers() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let server = rt.block_on(server::start(server::ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() }, |_| {})).unwrap();
-        let addr = server.addr.to_string();
-
-        let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
-        let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
-        let c = Client::connect(&addr, "carol", Identity::generate().unwrap()).unwrap();
-        let wait_id = |cl: &Client| wait_for(cl, |v| v.id.is_some()).id.unwrap();
-        let _ia = wait_id(&a);
-        let ib = wait_id(&b);
-        let _ic = wait_id(&c);
-
-        for (cl, x) in [(&a, 0.0), (&b, 5.0), (&c, 10.0)] {
-            cl.send_state(PlayerState { seq: 1, pos: [x, 0.0, 0.0], ..PlayerState::default() });
+        let (_rt, _server, addr) = serve();
+        let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        let (a, b, c) = (join("Driver A"), join("Driver B"), join("Observer"));
+        let ib = wait_for(&b, |v| v.players.len() == 2).id.unwrap();
+        let pos = |x| [x, 0., 0.];
+        for client in [&a, &b, &c] {
+            client.send_state(PlayerState { seq: 1, pos: pos(1.), ..Default::default() });
         }
-        wait_for(&c, |v| v.players.len() >= 2);
-
-        a.spawn_object(ObjectKind::Vehicle, 0x3d45_e1e6_9ec0_9232, [0.0, 0.0, 0.0], 0.0);
-        let oid = wait_for(&a, |v| !v.objects.is_empty()).objects.keys().next().copied().unwrap();
-        wait_for(&b, |v| v.objects.contains_key(&oid));
-        wait_for(&c, |v| v.objects.contains_key(&oid));
-
-        for i in 1..=6u32 {
-            a.send_object_state(oid, PlayerState {
-                seq: i,
-                time: 900_000 + i * 50,
-                pos: [i as f32 * 2.0, 0.0, 0.0],
-                vehicle: 0x3d45_e1e6_9ec0_9232,
-                ..PlayerState::default()
-            });
-            std::thread::sleep(Duration::from_millis(20));
+        a.spawn_object(ObjectKind::Vehicle, 0x3d45, pos(1.), 0.);
+        let o = wait_for(&c, |v| !v.objects.is_empty()).objects.into_values().next().unwrap();
+        // Each game stamps states with its own clock: A's has run 15 minutes, B's 10 seconds.
+        let move_car = |client: &Client, seq, time, x| {
+            client.send_object_state(o.id, PlayerState { seq, time, pos: pos(x), ..Default::default() })
+        };
+        let saw = |x| {
+            let v = wait_for(&c, |v| v.object_states.get(&o.id).is_some_and(|(s, _)| s.pos == pos(x)));
+            assert_eq!(v.object_states[&o.id].0.pos, pos(x));
+        };
+        for i in 1..=4u32 {
+            move_car(&a, i, 900_000 + i * 50, 1. + i as f32);
+            saw(1. + i as f32);
         }
-        wait_for(&c, |v| v.object_history.get(&oid).is_some_and(|h| !h.is_empty()));
-
-        a.close();
-        wait_for(&b, |v| v.objects.get(&oid).is_some_and(|o| o.owner == ib));
-
-        for i in 1..=6u32 {
-            b.send_object_state(oid, PlayerState {
-                seq: i,
-                time: 10_000 + i * 50,
-                pos: [20.0 + i as f32 * 2.0, 0.0, 0.0],
-                vehicle: 0x3d45_e1e6_9ec0_9232,
-                ..PlayerState::default()
-            });
-            std::thread::sleep(Duration::from_millis(20));
+        b.send_state(PlayerState { seq: 2, seat: -1, seat_parent: o.id, vehicle: o.model, pos: pos(5.), flags: flags::DRIVER | flags::IN_VEHICLE, ..Default::default() });
+        assert_eq!(wait_for(&c, |v| v.states.get(&ib).is_some_and(|s| s.0.seat_parent == o.id)).states[&ib].0.seat_parent, o.id);
+        b.take(o.id);
+        assert_eq!(wait_for(&c, |v| v.objects[&o.id].owner == ib).objects[&o.id].owner, ib);
+        for i in 1..=4u32 {
+            move_car(&b, i, 10_000 + i * 50, 10. + i as f32);
+            saw(10. + i as f32);
         }
-        let mut view = wait_for(&c, |v| {
-            v.object_history.get(&oid).is_some_and(|h| {
-                h.iter().any(|(s, _)| s.pos[0] < 20.0) && h.iter().any(|(s, _)| s.pos[0] >= 22.0)
-            })
-        });
-        let history = view.object_history.get_mut(&oid).unwrap();
-        assert!(history.len() >= 2, "expected states from both owners: {history:?}");
-        for w in history.make_contiguous().windows(2) {
-            let dt = w[1].0.time.wrapping_sub(w[0].0.time);
-            assert!(dt > 0 && dt < 5_000, "clock jumped across handoff: {} -> {}", w[0].0.time, w[1].0.time);
+        let history: Vec<_> = c.view().object_history[&o.id].iter().map(|(s, _)| (s.pos[0], s.time)).collect();
+        assert!(history.iter().any(|&(x, _)| x < 10.) && history.iter().any(|&(x, _)| x > 10.), "states from both owners: {history:?}");
+        for w in history.windows(2) {
+            let dt = w[1].1.wrapping_sub(w[0].1);
+            assert!(dt > 0 && dt < 5_000, "the car's clock jumped across the handoff: {history:?}");
         }
-
-        drop((b, c, server));
     }
 }
