@@ -59,6 +59,7 @@ impl Link {
 pub struct Relay {
     pub addr: SocketAddr,
     bytes: Arc<[AtomicU64; 2]>,
+    packets: Arc<[AtomicU64; 2]>,
     outage: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -70,9 +71,10 @@ impl Relay {
         socket.set_nonblocking(true).unwrap();
         let addr = socket.local_addr().unwrap();
         let bytes = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+        let packets = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
         let stop = Arc::new(AtomicBool::new(false));
         let outage = Arc::new(AtomicBool::new(false));
-        let (end, count, out) = (stop.clone(), bytes.clone(), outage.clone());
+        let (end, count, out, sent) = (stop.clone(), bytes.clone(), outage.clone(), packets.clone());
         let worker = thread::spawn(move || {
             let mut links = [seed.max(1), (seed ^ 0x37214ab).max(1)].map(|rng| Link {
                 profile,
@@ -103,6 +105,7 @@ impl Relay {
                         (0, server)
                     };
                     count[lane].fetch_add(n as u64, Relaxed);
+                    sent[lane].fetch_add(1, Relaxed);
                     if let Some(at) = links[lane].arrive(now, n, out.load(Relaxed)) {
                         serial += 1;
                         queue.insert((at, serial), (dest, buf[..n].to_vec()));
@@ -129,6 +132,7 @@ impl Relay {
         Self {
             addr,
             bytes,
+            packets,
             stop,
             outage,
             worker: Some(worker),
@@ -139,6 +143,10 @@ impl Relay {
     }
     pub fn bytes(&self) -> (u64, u64) {
         (self.bytes[0].load(Relaxed), self.bytes[1].load(Relaxed))
+    }
+    /// UDP packets seen (to the server, from the server).
+    pub fn packets(&self) -> (u64, u64) {
+        (self.packets[0].load(Relaxed), self.packets[1].load(Relaxed))
     }
 }
 impl Drop for Relay {
