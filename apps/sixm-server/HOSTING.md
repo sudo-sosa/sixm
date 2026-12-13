@@ -239,6 +239,7 @@ The console itself can always run everything.
 | `invite` | the line to send a friend |
 | `players` | who is in |
 | `admin`, `admin add <player>`, `admin remove <player>` | admins |
+| `leader`, `leader <player>`, `leader off` | who runs a group's people and traffic |
 | `time 18:30`, `weather rain` (fades in over 30 s), `weather instant rain`, `weather none`, `ambient on\|off`, `world` | the world |
 | `objects`, `remove <id>` | the shared cars and objects |
 | `resources` | the resources and whether they run |
@@ -306,6 +307,12 @@ A joined game holds its own traffic back only within 85 m of its leader
 their own too, and cars and people can show twice. For a small group that
 keeps together, try `population_join = 85` and `population_leave = 105`:
 players farther apart then each have their own world, without doubles.
+
+The leader is the group's earliest player, unless you choose one: the
+player with the strongest PC and line. With them in, type `leader <player>`
+into the server (until it stops), or set `population_leader` in
+`server.toml` to the key that `leader` shows. They then lead any group they
+are in; away from the others, the group's earliest player does.
 
 ## 8. Versions
 

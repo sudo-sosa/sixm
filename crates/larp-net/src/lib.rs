@@ -2018,17 +2018,43 @@ mod tests {
         // own traffic back): 300 m apart, each runs its own world.
         use server::{PopulationRange, populations_set};
         let (small, rides) = (PopulationRange { join: 85.0, leave: 105.0 }, BTreeMap::new());
-        let near = populations_set(&[(1, [0.0; 3]), (2, [80.0, 0.0, 0.0])], &none, &rides, small);
+        let two = [(1, [0.0; 3]), (2, [80.0, 0.0, 0.0])];
+        let near = populations_set(&two, &none, &rides, small, None);
         assert_eq!(near[&2], Some(1));
         let apart = [(1, [0.0; 3]), (2, [300.0, 0.0, 0.0])];
-        assert_eq!(populations_set(&apart, &none, &rides, small)[&2], None);
+        assert_eq!(populations_set(&apart, &none, &rides, small, None)[&2], None);
         assert_eq!(populations(&apart, &none)[&2], Some(1), "the default still groups them");
         // 100 m: too far to join, near enough to stay; 110 m, gone.
         let at = |x| [(1, [0.0; 3]), (2, [x, 0.0, 0.0])];
-        assert_eq!(populations_set(&at(100.0), &none, &rides, small)[&2], None);
-        assert_eq!(populations_set(&at(100.0), &near, &rides, small)[&2], Some(1));
-        assert_eq!(populations_set(&at(110.0), &near, &rides, small)[&2], None);
+        assert_eq!(populations_set(&at(100.0), &none, &rides, small, None)[&2], None);
+        assert_eq!(populations_set(&at(100.0), &near, &rides, small, None)[&2], Some(1));
+        assert_eq!(populations_set(&at(110.0), &near, &rides, small, None)[&2], None);
         assert_eq!(PopulationRange::default(), PopulationRange { join: 400.0, leave: 500.0 });
+    }
+
+    /// The host's chosen player leads the group they are in, even one that
+    /// formed before them; away from it, or out, the earliest leads.
+    #[test]
+    fn a_chosen_player_leads_their_group() {
+        use std::collections::BTreeMap;
+        use server::{PopulationRange, populations_set};
+        let (none, rides, range) = (BTreeMap::new(), BTreeMap::new(), PopulationRange::default());
+        let at = [(1, [0.0; 3]), (2, [50.0, 0.0, 0.0]), (3, [60.0, 0.0, 0.0])];
+        let p = populations_set(&at, &none, &rides, range, Some(3));
+        assert_eq!((p[&1], p[&2], p[&3]), (Some(3), Some(3), None));
+        let before = populations_set(&at, &none, &rides, range, None);
+        assert_eq!(before[&3], Some(1));
+        let p = populations_set(&at, &before, &rides, range, Some(3));
+        assert_eq!((p[&1], p[&2], p[&3]), (Some(3), Some(3), None), "takes over");
+        let far = [(1, [0.0; 3]), (2, [50.0, 0.0, 0.0]), (3, [1000.0, 0.0, 0.0])];
+        let p = populations_set(&far, &before, &rides, range, Some(3));
+        assert_eq!((p[&1], p[&2], p[&3]), (None, Some(1), None));
+        let p = populations_set(&at[..2], &before, &rides, range, Some(3));
+        assert_eq!((p[&1], p[&2]), (None, Some(1)), "not in");
+        // A chosen passenger shows their driver's group, led as before.
+        let rides = BTreeMap::from([(3, 2)]);
+        let p = populations_set(&at, &none, &rides, range, Some(3));
+        assert_eq!((p[&1], p[&2], p[&3]), (None, Some(1), Some(1)));
     }
 
     #[test]

@@ -129,6 +129,7 @@ pub struct Config {
     people: Option<larp_net::proto::Density>,
     population_join: Option<f32>,
     population_leave: Option<f32>,
+    population_leader: Option<String>,
     first_join: Option<bool>,
     welcome: Option<String>,
     name_filter: Option<bool>,
@@ -334,6 +335,11 @@ pub fn apply(args: &mut Args, given: &ArgMatches, c: Config) {
     }
     if let Some(v) = c.traffic && !flag("traffic") { args.traffic = v; }
     if let Some(v) = c.people && !flag("people") { args.people = v; }
+    if let Some(k) = c.population_leader
+        && !flag("population_leader")
+    {
+        args.population_leader = (!k.trim().is_empty()).then_some(k);
+    }
     if let Some(a) = c.ambient
         && !flag("no_ambient")
     {
@@ -641,6 +647,13 @@ mod tests {
         assert_eq!(range(&server, "population_join = 85\npopulation_leave = 105.5"), (85.0, 105.5));
         let flag = ["sixm-server", "--population-join", "60"];
         assert_eq!(range(&flag, "population_join = 85"), (60.0, 500.0));
+        let leader = |text: &str| {
+            let (mut a, m) = parse(&server);
+            apply(&mut a, &m, toml::from_str(text).unwrap());
+            a.population_leader
+        };
+        assert_eq!(leader(TEMPLATE), None);
+        assert_eq!(leader("population_leader = \"ab12\"").as_deref(), Some("ab12"));
     }
 
     #[test]
