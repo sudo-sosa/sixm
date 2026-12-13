@@ -94,6 +94,8 @@ pub struct ServerOptions {
     /// Fluxer passes: whose are taken, whether one is needed
     /// ([`crate::fluxer`]). `None`, no word of Fluxer.
     pub fluxer: Option<FluxerOptions>,
+    /// How near players share one population ([`PopulationRange`]).
+    pub population_range: PopulationRange,
 }
 
 /// How a server takes Fluxer passes. The server list's are always taken.
@@ -166,7 +168,7 @@ pub fn reach(kind: ImpactKind) -> f32 {
 
 impl Default for ServerOptions {
     fn default() -> Self {
-        ServerOptions { bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, fluxer: None }
+        ServerOptions { bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, fluxer: None, population_range: PopulationRange::default() }
     }
 }
 
@@ -188,6 +190,22 @@ fn ambient(o: &NetObject) -> bool {
 /// than [`POPULATION_LEAVE`] from its leader runs its own again.
 pub const POPULATION_JOIN: f32 = 400.0;
 pub const POPULATION_LEAVE: f32 = 500.0;
+
+/// How near (m) players share one population: one joins a leader within
+/// `join` of it and runs its own again past `leave`. A follower's game holds
+/// its own traffic back only within 85 m of its leader (105 m once it has),
+/// `mods/sixm/src/npcs.rs`: farther in a group, both games run theirs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PopulationRange {
+    pub join: f32,
+    pub leave: f32,
+}
+
+impl Default for PopulationRange {
+    fn default() -> Self {
+        PopulationRange { join: POPULATION_JOIN, leave: POPULATION_LEAVE }
+    }
+}
 /// An NPC or parked car this far (m) from its owner leaves that owner.
 pub const PED_FAR: f32 = 280.0;
 /// An NPC goes on in a player's game within this (m) of it, when its owner
@@ -433,6 +451,7 @@ struct Hub {
     object_window: ObjectWindow,
     /// Every player runs their own people: no one is told to show another's.
     own_peds: bool,
+    population_range: PopulationRange,
     next_id: u32,
     /// Each player's id, by key, for as long as the server runs: a player
     /// who comes back (a game reloaded, crashed or lost its network) gets
@@ -1326,6 +1345,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         rules, bans, whitelist,
         object_window: ObjectWindow::default(),
         own_peds: false,
+        population_range: options.population_range,
         next_id: 1,
         ids: std::collections::HashMap::new(),
         peers: BTreeMap::new(),
@@ -1427,7 +1447,7 @@ async fn keep(shared: Shared, log: Log) {
             let zones = if h.own_peds { Default::default() } else { zones };
             for zone in zones {
                 let there: Vec<(u32, [f32; 3])> = at.iter().copied().filter(|(id, _)| h.zone_of(*id) == zone).collect();
-                now.extend(populations_riding(&there, &before, &riding));
+                now.extend(populations_set(&there, &before, &riding, h.population_range));
             }
             let mut told = Vec::new();
             for (id, p) in h.peers.iter_mut() {
@@ -1577,9 +1597,19 @@ pub fn rides(cars: &[RideCar]) -> BTreeMap<u32, u32> {
 /// joined first used to lead, and the shared car then met traffic on the
 /// passenger's screen that its driver never had (2026-12-11).
 pub fn populations_riding(at: &[(u32, [f32; 3])], before: &BTreeMap<u32, Option<u32>>, rides: &BTreeMap<u32, u32>) -> BTreeMap<u32, Option<u32>> {
+    populations_set(at, before, rides, PopulationRange::default())
+}
+
+/// [`populations_riding`] with the server's own [`PopulationRange`].
+pub fn populations_set(
+    at: &[(u32, [f32; 3])],
+    before: &BTreeMap<u32, Option<u32>>,
+    rides: &BTreeMap<u32, u32>,
+    range: PopulationRange,
+) -> BTreeMap<u32, Option<u32>> {
     let here = |id: &u32| at.iter().any(|(p, _)| p == id);
     let riding = |id: &u32| rides.get(id).is_some_and(here);
-    let mut out = populations_of(&at.iter().copied().filter(|(id, _)| !riding(id)).collect::<Vec<_>>(), before);
+    let mut out = populations_of(&at.iter().copied().filter(|(id, _)| !riding(id)).collect::<Vec<_>>(), before, range);
     for (id, _) in at.iter().filter(|(id, _)| riding(id)) {
         let driver = rides[id];
         out.insert(*id, Some(out.get(&driver).copied().flatten().unwrap_or(driver)));
@@ -1587,14 +1617,14 @@ pub fn populations_riding(at: &[(u32, [f32; 3])], before: &BTreeMap<u32, Option<
     out
 }
 
-fn populations_of(at: &[(u32, [f32; 3])], before: &BTreeMap<u32, Option<u32>>) -> BTreeMap<u32, Option<u32>> {
+fn populations_of(at: &[(u32, [f32; 3])], before: &BTreeMap<u32, Option<u32>>, range: PopulationRange) -> BTreeMap<u32, Option<u32>> {
     let mut sorted = at.to_vec();
     sorted.sort_by_key(|(id, _)| *id);
     let mut leaders: Vec<(u32, [f32; 3])> = Vec::new();
     let mut out = BTreeMap::new();
     for (id, pos) in sorted {
-        let kept = before.get(&id).copied().flatten().and_then(|l| leaders.iter().find(|(lid, _)| *lid == l)).filter(|(_, lp)| dist(*lp, pos) <= POPULATION_LEAVE);
-        let joined = kept.or_else(|| leaders.iter().find(|(_, lp)| dist(*lp, pos) <= POPULATION_JOIN));
+        let kept = before.get(&id).copied().flatten().and_then(|l| leaders.iter().find(|(lid, _)| *lid == l)).filter(|(_, lp)| dist(*lp, pos) <= range.leave);
+        let joined = kept.or_else(|| leaders.iter().find(|(_, lp)| dist(*lp, pos) <= range.join));
         match joined {
             Some((l, _)) => {
                 out.insert(id, Some(*l));
