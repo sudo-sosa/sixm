@@ -118,6 +118,10 @@ struct Args {
     /// And runs their own again farther than this (m) from them.
     #[arg(long, default_value_t = larp_net::server::POPULATION_LEAVE)]
     population_leave: f32,
+    /// A player's public key (hex, as in admins.txt): they run the people and
+    /// traffic of the group they are in (else its earliest player).
+    #[arg(long)]
+    population_leader: Option<String>,
     /// Require a unique character name before joining either mode.
     #[arg(long)]
     first_join: bool,
@@ -357,6 +361,12 @@ fn main() {
             if !(range.join >= 0.0 && range.leave >= range.join) {
                 return stop("population_leave must be at least population_join (m)".into());
             }
+            let leader = args.population_leader.as_deref().map(str::trim).filter(|k| !k.is_empty());
+            if leader.is_some_and(|k| !is_key(k)) {
+                let why = "a player's whole key, 64 hex digits (`leader <player>` shows it)";
+                return stop(format!("population_leader: {why}"));
+            }
+            let range = (range, leader.map(str::to_owned));
             serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins), (args.own_peds, range), character_names, rules)
         }
         Some(Command::Links { what }) => match links::links(&what) {
@@ -449,6 +459,41 @@ fn find_player(server: &larp_net::server::Server, who: &str) -> Option<larp_net:
     players.iter().find(|p| Some(p.id) == id).or_else(|| players.iter().find(|p| p.name.eq_ignore_ascii_case(who))).cloned()
 }
 
+/// A player's whole public key: 64 hex digits.
+fn is_key(k: &str) -> bool {
+    k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// `leader`, `leader <player|key>`, `leader off`: who runs the people and
+/// traffic of the group they are in, until the server stops.
+fn leader_command(server: &larp_net::server::Server, rest: &str) -> String {
+    let earliest = "each group's earliest player leads its people and traffic";
+    match rest {
+        "" => match server.population_leader() {
+            None => earliest.into(),
+            Some(key) => {
+                let p = server.players().into_iter().find(|p| p.key == key);
+                let who = p.map_or("not in now".into(), |p| format!("#{} {}", p.id, p.name));
+                format!("{key} ({who}) leads the group they are in")
+            }
+        },
+        "off" => {
+            server.set_population_leader(None);
+            format!("{earliest} (until the server stops)")
+        }
+        who => {
+            let key = match find_player(server, who) {
+                Some(p) => p.key,
+                None if is_key(who) => who.to_ascii_lowercase(),
+                None => return format!("no player `{who}` in (`players` lists them)"),
+            };
+            server.set_population_leader(Some(key.clone()));
+            format!("{key} leads the group they are in until the server stops; \
+to keep it, population_leader = \"{key}\" in server.toml")
+        }
+    }
+}
+
 /// `admin`, `admin add <player>`, `admin remove <player|key>`.
 fn admin_command(server: &larp_net::server::Server, admins: &Admins, rest: &str) -> String {
     let (what, who) = rest.split_once(' ').map_or((rest, ""), |(a, b)| (a, b.trim()));
@@ -527,6 +572,7 @@ fn admin(server: &larp_net::server::Server, admins: &Admins, line: &str) -> Opti
             format!("{} players: {}", p.len(), names.join(", "))
         }
         "admin" | "admins" => admin_command(server, admins, rest),
+        "leader" => leader_command(server, rest),
         "objects" => {
             let o = server.objects();
             let lines: Vec<String> = o
@@ -540,7 +586,8 @@ fn admin(server: &larp_net::server::Server, admins: &Admins, line: &str) -> Opti
             _ => format!("no object `{rest}`"),
         },
         "help" => "rules [reload] | who [home|private|everyone] | invite | world | time HH:MM | weather [instant] <name|hex|none> | weather cycle | ambient on|off | players | objects | remove <id> | \
-admin [add|remove <player>] | resources | start <name> | stop <name> | restart <name> | refresh | <a resource's command>"
+admin [add|remove <player>] | leader [<player>|off] | \
+resources | start <name> | stop <name> | restart <name> | refresh | <a resource's command>"
             .into(),
         _ => return None,
     })
@@ -620,7 +667,7 @@ fn serve(
     (who, public, open_port, introduce, config_path): (Option<reach::Who>, Option<String>, bool, bool, std::path::PathBuf),
     cert: std::path::PathBuf,
     (resource_dir, admins): (std::path::PathBuf, Admins),
-    (own_peds, population_range): (bool, PopulationRange),
+    (own_peds, (population_range, leader)): (bool, (PopulationRange, Option<String>)),
     character_names: Option<std::path::PathBuf>,
     rules: HostRules,
 ) {
@@ -653,6 +700,10 @@ fn serve(
             let PopulationRange { join, leave } = population_range;
             println!("{} players share people and traffic within {join} m, until {leave} m", stamp());
         }
+        if let Some(key) = &leader {
+            println!("{} {} leads the people and traffic of their group", stamp(), &key[..8]);
+        }
+        server.set_population_leader(leader);
         println!("{} sixm-server on {} (UDP/QUIC); certificate sha256 {}", stamp(), server.addr, server.fingerprint);
         println!("{} builds: min_build={} old_builds={}", stamp(), builds.minimum(), if builds.refuse { "refuse" } else { "warn" });
         println!("{} world: {}", stamp(), show(&server.world()));
