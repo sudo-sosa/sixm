@@ -27,6 +27,10 @@ without a file asks for visibility and name, then writes the setup.
 | `minute_ms` | integer | 2000 | 0–4294967295 real milliseconds per game minute; 0 freezes time. | `3000` |
 | `weather` | string | cycle | Blank or `"cycle"` for shared changes; `"none"` for local weather. Otherwise a name or `0x` hex value up to FFFFFFFF. Names are hashed, not checked against a list. | `"rain"` |
 | `ambient` | boolean | true | true/false: game pedestrians and traffic. | `false` |
+| `population_join` | number | 400 | Nonnegative metres within which a player joins a group's shared population. Must not exceed `population_leave`. | `85` |
+| `population_leave` | number | 500 | Metres past which a grouped player returns to their own population, at least `population_join`. | `105` |
+| `population_leader` | string | `""` | Blank, or a full 64-hex-digit player public key that leads any population group they join except as a passenger. | `""` |
+| `own_peds` | boolean | false | true/false: disable population grouping so every player runs their own pedestrians and traffic, matching `--own-peds`. | `false` |
 | `resources` | string | `"resources"` | Resource directory path. A missing folder means no resources, including chat. | `"resources"` |
 | `key` | string | `"sixm-server.key"` | Server identity file path, created if missing. Keep it private and stable. | `"sixm-server.key"` |
 
