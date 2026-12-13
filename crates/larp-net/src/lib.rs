@@ -2014,6 +2014,21 @@ mod tests {
         let after = populations(&[(2, [50.0, 0.0, 0.0]), (4, [60.0, 0.0, 0.0])], &p);
         assert_eq!(after[&2], None);
         assert_eq!(after[&4], Some(2));
+        // A host's smaller range (85/105 m, where a follower's game holds its
+        // own traffic back): 300 m apart, each runs its own world.
+        use server::{PopulationRange, populations_set};
+        let (small, rides) = (PopulationRange { join: 85.0, leave: 105.0 }, BTreeMap::new());
+        let near = populations_set(&[(1, [0.0; 3]), (2, [80.0, 0.0, 0.0])], &none, &rides, small);
+        assert_eq!(near[&2], Some(1));
+        let apart = [(1, [0.0; 3]), (2, [300.0, 0.0, 0.0])];
+        assert_eq!(populations_set(&apart, &none, &rides, small)[&2], None);
+        assert_eq!(populations(&apart, &none)[&2], Some(1), "the default still groups them");
+        // 100 m: too far to join, near enough to stay; 110 m, gone.
+        let at = |x| [(1, [0.0; 3]), (2, [x, 0.0, 0.0])];
+        assert_eq!(populations_set(&at(100.0), &none, &rides, small)[&2], None);
+        assert_eq!(populations_set(&at(100.0), &near, &rides, small)[&2], Some(1));
+        assert_eq!(populations_set(&at(110.0), &near, &rides, small)[&2], None);
+        assert_eq!(PopulationRange::default(), PopulationRange { join: 400.0, leave: 500.0 });
     }
 
     #[test]

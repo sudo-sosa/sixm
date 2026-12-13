@@ -75,7 +75,7 @@ mod database;
 mod weather;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
-use larp_net::server::{BuildPolicy, ServerOptions, HostRules, start_with_rules};
+use larp_net::server::{BuildPolicy, PopulationRange, ServerOptions, HostRules, start_with_rules};
 use larp_net::{Client, Event, Identity, Impact, ImpactKind, ObjectKind, PlayerState, World, flags};
 
 #[derive(Parser)]
@@ -128,6 +128,12 @@ struct Args {
     /// Experimental held_v2 opt-in.
     #[arg(long)]
     held: bool,
+    /// A player joins a nearby player's people and traffic within this (m) of them.
+    #[arg(long, default_value_t = larp_net::server::POPULATION_JOIN)]
+    population_join: f32,
+    /// And runs their own again farther than this (m) from them.
+    #[arg(long, default_value_t = larp_net::server::POPULATION_LEAVE)]
+    population_leave: f32,
     /// Require a unique character name before joining either mode.
     #[arg(long)]
     first_join: bool,
@@ -442,11 +448,15 @@ fn main() {
             let admins = Admins { keys: std::sync::Arc::new(std::sync::RwLock::new(admins)), file: admins_path };
             let character_names = args.first_join.then(|| std::path::Path::new(&args.key).with_extension("character-names.json"));
             let builds = BuildPolicy { min_build: args.min_build, refuse: args.old_builds == config::OldBuilds::Refuse };
+            let range = PopulationRange { join: args.population_join, leave: args.population_leave };
+            if !(range.join >= 0.0 && range.leave >= range.join) {
+                return stop("population_leave must be at least population_join (m)".into());
+            }
             let fluxer = match fluxer_options(&args) {
                 Ok(f) => f,
                 Err(e) => return stop(e),
             };
-            if let Some(next) = serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins, admin_tag), args.own_peds, args.held, character_names, rules, fluxer) {
+            if let Some(next) = serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins, admin_tag), (args.own_peds, range), args.held, character_names, rules, fluxer) {
                 restart::relaunch(next, |line| println!("{} {line}", stamp()));
             }
         }
@@ -864,7 +874,7 @@ fn serve(
     (who, public, open_port, introduce, config_path, config_explicit): (Option<reach::Who>, Option<String>, bool, bool, std::path::PathBuf, bool),
     cert: std::path::PathBuf,
     (resource_dir, admins, admin_tag): (std::path::PathBuf, Admins, config::AdminTag),
-    own_peds: bool,
+    (own_peds, population_range): (bool, PopulationRange),
     held: bool,
     character_names: Option<std::path::PathBuf>,
     rules: HostRules,
@@ -889,7 +899,7 @@ fn serve(
         // behind a router, unless we are the one everybody can reach.
         let test = !introduce && std::env::var_os("SIXM_INTRODUCER").is_some();
         let mut server = loop {
-            let options = ServerOptions { bind: at, max_players, builds, world, cert: Some(cert.clone()), character_names: character_names.clone(), introduce: introducer.clone(), behind_router: test, held, fluxer: Some(fluxer.clone()), ..ServerOptions::default() };
+            let options = ServerOptions { bind: at, max_players, builds, world, cert: Some(cert.clone()), character_names: character_names.clone(), introduce: introducer.clone(), behind_router: test, held, fluxer: Some(fluxer.clone()), population_range, ..ServerOptions::default() };
             match start_with_rules(options, Some(admins.file.with_file_name("bans.json")), admins.keys.clone(), rules.clone(), |line| println!("{} {line}", stamp())).await {
                 Ok(s) => break s,
                 Err(_) if public.is_none() && at.port() != 0 && at.port() < bind.port().saturating_add(9) && std::net::UdpSocket::bind(at).is_err() => at.set_port(at.port() + 1),
@@ -904,6 +914,10 @@ fn serve(
         }
         server.set_own_peds(own_peds);
         restart::started();
+        if population_range != PopulationRange::default() {
+            let PopulationRange { join, leave } = population_range;
+            println!("{} players share people and traffic within {join} m, until {leave} m", stamp());
+        }
         println!("{} sixm-server on {} (UDP/QUIC); certificate sha256 {}", stamp(), server.addr, server.fingerprint);
         println!("{} builds: min_build={} old_builds={}", stamp(), builds.minimum(), if builds.refuse { "refuse" } else { "warn" });
         println!("{} world: {}", stamp(), show(&server.world()));

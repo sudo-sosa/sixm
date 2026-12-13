@@ -291,6 +291,22 @@ See the [script reference](https://github.com/traidy2222/sixm/blob/main/docs/mod
 and resource limits. Script sandboxing limits access; it is not a safety
 guarantee. Only join hosts and run resources you trust.
 
+### Shared people and traffic
+
+Players near each other see one set of people and traffic: one of them (the
+leader) runs it, and the others' games show copies of it. In `server.toml`:
+
+```
+population_join = 400   # join a leader within this many metres of them
+population_leave = 500  # and run your own again past this
+```
+
+A joined game holds its own traffic back only within 85 m of its leader
+(105 m once it has). Between that and `population_join`, both games run
+their own too, and cars and people can show twice. For a small group that
+keeps together, try `population_join = 85` and `population_leave = 105`:
+players farther apart then each have their own world, without doubles.
+
 ## 8. Versions
 
 A server and the games joining it must run the same sixm protocol. A game of
