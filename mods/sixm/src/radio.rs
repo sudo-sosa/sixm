@@ -314,6 +314,15 @@ pub fn normalize_radio_reading(
     rad
 }
 
+/// The station whose current track the send path may read: the emitter's
+/// active station, only once its own name hash has read (the pointer passed
+/// that check) and never while the emitter is retuning. Otherwise the station
+/// goes out without a track: mid-retune the emitter's fields are in flux, and
+/// a pointer whose hash did not read is not called into.
+pub fn send_track_station(station_ptr: usize, active_hash: u32, retuning: bool) -> Option<usize> {
+    (!retuning && active_hash != 0 && station_ptr != 0).then_some(station_ptr)
+}
+
 /// Decides when to send a [`VehicleRadio`] datagram: immediately on first
 /// read, any enable/station/track change, or `> 1500 ms` track-time jump;
 /// otherwise every `2500 ms` while ON (`5000 ms` while OFF).
@@ -764,7 +773,7 @@ mod engine {
     use larp_mod_api::Guid;
     use larp_net::VehicleRadio;
 
-    use super::{is_concrete_station_hash, normalize_radio_reading};
+    use super::{is_concrete_station_hash, normalize_radio_reading, send_track_station};
 
     pub(super) const USER_MIN_ADDR: usize = 0x1_0000;
     const ENTITY_TYPE_OFF: usize = 0x30;
@@ -1060,6 +1069,73 @@ mod engine {
         f(veh) != 0
     }
 
+    /// A radio emitter's fields as read (all zero when the car has none yet).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(super) struct EmitterRead {
+        pub(super) em: usize,
+        pub(super) on: u8,
+        pub(super) station_ptr: usize,
+        /// The active station's own name hash; 0 when it did not read.
+        pub(super) active_hash: u32,
+        pub(super) tuned_hash: u32,
+        pub(super) retune_state: u32,
+    }
+
+    impl EmitterRead {
+        pub(super) const fn enabled(&self) -> bool {
+            self.on != 0
+        }
+
+        /// The active station's hash, else the tuned one.
+        pub(super) const fn station_hash(&self) -> u32 {
+            if self.active_hash != 0 {
+                self.active_hash
+            } else {
+                self.tuned_hash
+            }
+        }
+
+        pub(super) const fn retuning(&self) -> bool {
+            self.retune_state == 3
+        }
+    }
+
+    /// Reads a live vehicle's radio emitter fields without creating one.
+    ///
+    /// # Safety
+    /// Caller holds the native lock on the game thread, `caps.read_ok`, and
+    /// `veh` is a live `CVehicle*`.
+    pub(super) unsafe fn read_emitter(base: usize, veh: usize) -> Option<EmitterRead> {
+        if veh < USER_MIN_ADDR {
+            return None;
+        }
+        // SAFETY: entry bytes verified in `caps()`.
+        let f: extern "system" fn(usize) -> usize =
+            unsafe { std::mem::transmute(base + RVA_VEH_GET_EMITTER_CONST) };
+        let em = f(veh);
+        if em < USER_MIN_ADDR {
+            return Some(EmitterRead::default());
+        }
+        let on = read_mem::<u8>(em + RADIO_EMITTER_IS_ON_OFF).unwrap_or(0);
+        let station_ptr = read_mem::<usize>(em + RADIO_EMITTER_ACTIVE_STATION_OFF).unwrap_or(0);
+        let active_hash = if station_ptr >= USER_MIN_ADDR {
+            read_mem::<usize>(station_ptr + RADIO_STATION_SETTINGS_OFF)
+                .filter(|&s| s >= USER_MIN_ADDR)
+                .and_then(|s| read_mem::<u32>(s + RADIO_META_NAME_HASH_OFF))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        Some(EmitterRead {
+            em,
+            on,
+            station_ptr,
+            active_hash,
+            tuned_hash: read_mem::<u32>(em + RADIO_EMITTER_TUNED_HASH_OFF).unwrap_or(0),
+            retune_state: read_mem::<u32>(em + RADIO_EMITTER_RETUNE_STATE_OFF).unwrap_or(0),
+        })
+    }
+
     /// Reads a live vehicle's radio emitter without creating one:
     /// `(emitter_ptr, enabled, station_hash, station_ptr, retuning)`.
     ///
@@ -1070,34 +1146,8 @@ mod engine {
         base: usize,
         veh: usize,
     ) -> Option<(usize, bool, u32, usize, bool)> {
-        if veh < USER_MIN_ADDR {
-            return None;
-        }
-        // SAFETY: entry bytes verified in `caps()`.
-        let f: extern "system" fn(usize) -> usize =
-            unsafe { std::mem::transmute(base + RVA_VEH_GET_EMITTER_CONST) };
-        let em = f(veh);
-        if em < USER_MIN_ADDR {
-            return Some((0, false, 0, 0, false));
-        }
-        let enabled = read_mem::<u8>(em + RADIO_EMITTER_IS_ON_OFF).unwrap_or(0) != 0;
-        let station_ptr = read_mem::<usize>(em + RADIO_EMITTER_ACTIVE_STATION_OFF).unwrap_or(0);
-        let active_hash = if station_ptr >= USER_MIN_ADDR {
-            read_mem::<usize>(station_ptr + RADIO_STATION_SETTINGS_OFF)
-                .filter(|&s| s >= USER_MIN_ADDR)
-                .and_then(|s| read_mem::<u32>(s + RADIO_META_NAME_HASH_OFF))
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        let tuned_hash = read_mem::<u32>(em + RADIO_EMITTER_TUNED_HASH_OFF).unwrap_or(0);
-        let station_hash = if active_hash != 0 {
-            active_hash
-        } else {
-            tuned_hash
-        };
-        let retuning = read_mem::<u32>(em + RADIO_EMITTER_RETUNE_STATE_OFF).unwrap_or(0) == 3;
-        Some((em, enabled, station_hash, station_ptr, retuning))
+        let r = unsafe { read_emitter(base, veh) }?;
+        Some((r.em, r.enabled(), r.station_hash(), r.station_ptr, r.retuning()))
     }
 
     /// Reads the active music track on `station_ptr`:
@@ -1149,7 +1199,9 @@ mod engine {
         Some((list_hash, sound_hash, cur_s.max(0.0), dur_s))
     }
 
-    /// Samples a live vehicle's radio directly from its emitter.
+    /// Samples a live vehicle's radio directly from its emitter, with the
+    /// fields it was read from. The track is read only as
+    /// [`send_track_station`] allows.
     ///
     /// # Safety
     /// Caller holds the native lock on the game thread and `veh` is a live
@@ -1158,19 +1210,23 @@ mod engine {
         base: usize,
         caps: Caps,
         veh: usize,
-    ) -> Option<VehicleRadio> {
+    ) -> Option<(VehicleRadio, EmitterRead)> {
         if !caps.read_ok || !unsafe { veh_has_radio(base, veh) } {
             return None;
         }
-        let (_, enabled, station_hash, station_ptr, _) =
-            unsafe { read_emitter_radio_state(base, veh) }?;
-        let track = if enabled && is_concrete_station_hash(station_hash) {
+        let raw = unsafe { read_emitter(base, veh) }?;
+        let (enabled, station_hash) = (raw.enabled(), raw.station_hash());
+        let track = if enabled
+            && is_concrete_station_hash(station_hash)
+            && let Some(station_ptr) =
+                send_track_station(raw.station_ptr, raw.active_hash, raw.retuning())
+        {
             unsafe { read_station_current_track(base, caps, station_ptr) }
                 .map(|(list_hash, sound_hash, cur_s, _)| (list_hash, sound_hash, cur_s))
         } else {
             None
         };
-        Some(normalize_radio_reading(enabled, station_hash, track))
+        Some((normalize_radio_reading(enabled, station_hash, track), raw))
     }
 }
 
@@ -1357,7 +1413,8 @@ fn tick_windows(m: &Mod, client: &Client, view: &View, me: u32, now: Instant) {
                     };
                     reads.push((target, unsafe {
                         engine::read_vehicle_radio(base, caps, veh)
-                    }));
+                    }
+                    .map(|(radio, _)| radio)));
                 }
                 let picked = pick_radio_sends(
                     &mut st.send_trackers,
@@ -1886,6 +1943,23 @@ mod tests {
             apply.plan_emitter(&random_req, true, 0xCAFE, false, 5000.0, &mut limiter),
             RadioEmitterAction::TurnOff
         );
+    }
+
+    #[test]
+    fn the_send_path_reads_a_track_only_from_a_checked_station_and_not_while_retuning() {
+        let station = 0x7FF6_1234_0000usize;
+        // Settled: the active station's own name hash read.
+        assert_eq!(send_track_station(station, 0x5869_FB39, false), Some(station));
+        // Mid-retune: the station goes out without a track.
+        assert_eq!(send_track_station(station, 0x5869_FB39, true), None);
+        // The active station's hash read 0: the send falls back to the tuned
+        // hash, and the pointer that failed the check is not called into.
+        assert_eq!(send_track_station(station, 0, false), None);
+        assert_eq!(send_track_station(0, 0, false), None);
+        // Either way the station itself still goes out, without a track.
+        let no_track = normalize_radio_reading(true, 0x5869_FB39, None);
+        assert!(no_track.enabled() && !no_track.has_track());
+        assert_eq!(no_track.station_hash, 0x5869_FB39);
     }
 
     #[test]
