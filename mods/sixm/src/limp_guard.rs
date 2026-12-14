@@ -75,7 +75,15 @@ fn limp(state: u32) -> bool {
 
 /// `state` is asked only for a native that matters, `ours` only for a limp person.
 fn decide(hash: u64, state: impl FnOnce() -> Option<u32>, ours: impl FnOnce() -> bool) -> Do {
-    if !ends_ragdoll(hash) || !state().is_some_and(limp) || ours() { return Do::Call; }
+    if !ends_ragdoll(hash) { return Do::Call; }
+    let state = state();
+    // State 2 comes some calls before the free. A move must still work there
+    // (people sat in it for over 20 s), but the immediate clear has the gentle
+    // one to fall back on: a private-build crash (2026-12-13, title+0x52965A4)
+    // hit it while parking in a crowd.
+    let limp_now = state.is_some_and(limp);
+    let freeing_soon = state.is_some_and(|s| s & 15 == 2);
+    if !(limp_now || (freeing_soon && hash == n::CLEAR_PED_TASKS_IMMEDIATELY)) || ours() { return Do::Call; }
     if hash == n::CLEAR_PED_TASKS_IMMEDIATELY { Do::Gently } else { Do::NotNow }
 }
 
@@ -184,10 +192,20 @@ mod tests {
             assert_eq!(decide(n::SET_PED_INTO_VEHICLE, || Some(s), || false), Do::NotNow);
             assert_eq!(decide(n::SET_ENTITY_COORDS, || Some(s), || true), Do::Call, "our own player");
         }
-        for s in [0, 1, 2, ANIMATED, 8, 0x10 | ANIMATED] {
+        for s in [0, 1, ANIMATED, 8, 0x10 | ANIMATED] {
             assert_eq!(decide(n::CLEAR_PED_TASKS_IMMEDIATELY, || Some(s), || false), Do::Call);
         }
         assert_eq!(decide(n::SET_ENTITY_COORDS, || None, || false), Do::Call, "a car, or another build");
+    }
+
+    #[test]
+    fn about_to_free_clears_gently_but_still_moves() {
+        for s in [2, 0x20 | 2] {
+            assert_eq!(decide(n::CLEAR_PED_TASKS_IMMEDIATELY, || Some(s), || false), Do::Gently);
+            assert_eq!(decide(n::SET_ENTITY_COORDS, || Some(s), || false), Do::Call);
+            assert_eq!(decide(n::SET_PED_INTO_VEHICLE, || Some(s), || false), Do::Call);
+            assert_eq!(decide(n::CLEAR_PED_TASKS_IMMEDIATELY, || Some(s), || true), Do::Call, "our own player");
+        }
     }
 
     #[test]
