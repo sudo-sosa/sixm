@@ -91,15 +91,37 @@ type Entity = unsafe extern "system" fn(*const u64) -> usize;
 type Component = unsafe extern "system" fn(u32) -> usize;
 static LOOKUPS: OnceLock<Option<(Entity, Component)>> = OnceLock::new();
 
-/// `guid`'s ragdoll state; `None` for a car or an object, or on another build.
-/// Call with the native lock held.
-fn state(guid: [u64; 2]) -> Option<u32> {
-    let (entity, component) = (*LOOKUPS.get_or_init(|| {
+fn lookups() -> Option<(Entity, Component)> {
+    *LOOKUPS.get_or_init(|| {
         let base = crate::pool::title()?;
         (crate::pool::matches_code(ENTITY, &ENTITY_CODE) && crate::pool::matches_code(COMPONENT, &COMPONENT_CODE))
             // SAFETY: both entries were just matched in the build-checked title.
             .then(|| unsafe { (std::mem::transmute::<usize, Entity>(base + ENTITY), std::mem::transmute::<usize, Component>(base + COMPONENT)) })
-    }))?;
+    })
+}
+
+static LOOKUPS_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn lookups_line(matched: bool) -> &'static str {
+    if matched { "limp-guard: state lookups matched this title: the guard reads states" }
+    else { "limp-guard: state lookups did not match this title: the guard reads no state and lets every call through" }
+}
+
+/// For the startup line: whether the state lookups match, if the title is
+/// mapped already (they are then kept for the guard); else said at first use.
+pub(super) fn say_lookups(m: &larp_mod_api::Mod) {
+    if crate::pool::title_if_there().is_none() {
+        m.log("limp-guard: state lookups not checked yet (title not mapped); said at first use");
+        return;
+    }
+    LOOKUPS_SAID.store(true, Ordering::Relaxed);
+    m.log(lookups_line(lookups().is_some()));
+}
+
+/// `guid`'s ragdoll state; `None` for a car or an object, or on another build.
+/// Call with the native lock held.
+fn state(guid: [u64; 2]) -> Option<u32> {
+    let (entity, component) = lookups()?;
     // SAFETY: what IS_PED_RAGDOLL does, under the same lock: guid to entity
     // (checked to be a person), its index to the component, then its state.
     unsafe {
@@ -136,6 +158,10 @@ fn category(hash: u64) -> u32 {
 }
 
 pub(super) fn flush(m: &larp_mod_api::Mod) {
+    if !LOOKUPS_SAID.load(Ordering::Relaxed) && let Some(found) = LOOKUPS.get() {
+        LOOKUPS_SAID.store(true, Ordering::Relaxed);
+        m.log(lookups_line(found.is_some()));
+    }
     let sum = LINES.try_lock().ok().and_then(|mut l| l.sum(HELD.load(Ordering::Relaxed), std::time::Instant::now()));
     if let Some(line) = sum { m.log(&line); }
     if !ENABLED.load(Ordering::Relaxed) || SEEN.load(Ordering::Relaxed) == 0 { return; }

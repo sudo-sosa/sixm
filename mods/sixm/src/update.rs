@@ -19,6 +19,9 @@ mod policy;
 
 /// This build. Raised for every release: only a higher one replaces it.
 pub const BUILD: u32 = 191;
+/// The git commit it was built from ("unknown" without git), set by
+/// build.rs: private builds all say the same [`BUILD`].
+pub const COMMIT: &str = env!("SIXM_COMMIT");
 /// The release key's public half.
 const KEY: &str = larp_net::update::RELEASE_KEY;
 
@@ -564,6 +567,19 @@ pub fn command(m: &Mod, arg: Option<&str>) -> String {
             };
             format!("sixm build {BUILD}: {status}")
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_build_names_the_commit_it_was_made_from() {
+    let head = std::process::Command::new("git").args(["rev-parse", "--short=12", "HEAD"])
+        .current_dir(env!("CARGO_MANIFEST_DIR")).output().ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+    match head {
+        Some(head) => assert_eq!(COMMIT, head, "built from another commit, or the rebuild on a new commit did not happen"),
+        None => assert_eq!(COMMIT, "unknown"),
     }
 }
 
