@@ -654,6 +654,9 @@ fn claim_swap_ped(m: &Mod, swap: &mut PendingSwap, old_guid: Option<Guid>) -> Op
 fn reset_ped_state(m: &Mod, p: &mut Puppet, s: &PlayerState) {
     p.weapon = 0;
     p.armed_at = None;
+    // A new ped gets its weapon's tries afresh.
+    p.arm_tries = (0, 0);
+    p.shot_said = 0;
     p.base = None;
     p.ped_since = None;
     // The walk order was the old ped's; so was its jump, climb or ragdoll.

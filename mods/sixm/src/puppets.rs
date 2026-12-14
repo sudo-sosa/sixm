@@ -245,6 +245,10 @@ const MELEE_RANGE: f32 = 6.0;
 const SHOT_EVERY: Duration = Duration::from_millis(150);
 /// The least time between two tries at giving a puppet its weapon.
 const ARM_EVERY: Duration = Duration::from_secs(1);
+/// Failed tries at giving a puppet its weapon before the pistol stands in:
+/// some weapons never arrive by descriptor, and a shot is only seen and
+/// heard once the ped holds the weapon it is fired with.
+const ARM_TRIES: u8 = 3;
 /// How long one crouch task lasts; given again while its player stays down.
 const DUCK_FOR: Duration = Duration::from_millis(2000);
 
@@ -1123,6 +1127,10 @@ struct Puppet {
     weapon: u64,
     /// When its weapon was last asked for.
     armed_at: Option<Instant>,
+    /// The weapon last asked for and how many asks for it failed.
+    arm_tries: (u64, u8),
+    /// The weapon whose first shot in hand was logged.
+    shot_said: u64,
     seated_check: Option<Instant>,
     /// When a vehicle copy that died here, not in its owner's game, was last replaced.
     copy_renewed: Option<Instant>,
@@ -1281,7 +1289,7 @@ impl Puppet {
     }
 
     fn new() -> Self {
-        Puppet { bullet_block: None, move_refused_at: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default() }
+        Puppet { bullet_block: None, move_refused_at: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, arm_tries: (0, 0), shot_said: 0, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default() }
     }
 }
 
@@ -1971,6 +1979,53 @@ fn gentle_after(refused: Option<crate::native_task_order::Refused>) -> bool {
 #[cfg(test)]
 #[path = "puppets_retire_clear_tests.rs"]
 mod retire_clear_tests;
+
+/// The weapon a puppet's ped is given for its player's `want`: that one, or
+/// the pistol once `ARM_TRIES` asks for it have failed (it does not arrive by
+/// descriptor). Bare hands and no weapon are never swapped.
+fn arm_target(want: u64, tries: (u64, u8)) -> u64 {
+    if tries.0 == want && tries.1 >= ARM_TRIES && want != 0 && want != world::UNARMED { world::PISTOL } else { want }
+}
+
+/// Gives a puppet's ped its player's weapon (one ask every `ARM_EVERY`) and,
+/// while its player fires at `firing_at`, shows a shot every `SHOT_EVERY`.
+/// The shot is fired only with the weapon in the ped's hand: before that the
+/// shot native does nothing, no sound, no tracer, no hole.
+fn arm_and_shoot(m: &Mod, p: &mut Puppet, ped: Guid, want: u64, firing_at: Option<Vector3>) {
+    let target = arm_target(want, p.arm_tries);
+    if target != p.weapon && p.armed_at.is_none_or(|at| at.elapsed() >= ARM_EVERY) {
+        p.armed_at = Some(Instant::now());
+        if world::set_weapon(m, ped, target) {
+            p.weapon = target;
+            // The player's own weapon arrived: drawn again later, it gets
+            // its tries afresh.
+            if target == want { p.arm_tries = (0, 0); }
+        } else if target == want {
+            let tries = if p.arm_tries.0 == want { p.arm_tries.1.saturating_add(1) } else { 1 };
+            p.arm_tries = (want, tries);
+            if arm_target(want, p.arm_tries) != want {
+                m.log(&format!("puppet: weapon {want:#x} did not arrive after {tries} tries; the pistol stands in"));
+            }
+        }
+    }
+    if let Some(at) = firing_at
+        && p.weapon == target
+        && p.shot_at.is_none_or(|t| t.elapsed() >= SHOT_EVERY)
+    {
+        p.shot_at = Some(Instant::now());
+        world::shoot(m, ped, at, target);
+        // Once per weapon drawn: lines a silent shot in game up with a shot
+        // that was fired with the weapon in hand.
+        if p.shot_said != target {
+            p.shot_said = target;
+            m.log(&format!("puppet: first shot with {target:#x} in hand (its player holds {want:#x})"));
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "puppets_gunfire_tests.rs"]
+mod gunfire_tests;
 
 /// Takes a car away the same way: hidden and frozen now, deleted a little
 /// later, a few at a time. Deleted at once among a burst of others the game's
@@ -3786,6 +3841,9 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
     }
     if p.ped.guid().is_none() {
         p.weapon = 0;
+        // A new ped gets its weapon's tries afresh.
+        p.arm_tries = (0, 0);
+        p.shot_said = 0;
         p.base = None;
         p.stale_knockdown = None;
         p.player_floor_attempt = None;
@@ -4142,16 +4200,8 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
     }
     // Post-hit physics can strand a crouched owner before steering runs.
     if player_replica && p.handback != Handback::Idle && recover_knockdown(m, p, ped, s) { return; }
-    if s.weapon != p.weapon && p.armed_at.is_none_or(|at| at.elapsed() >= ARM_EVERY) {
-        p.armed_at = Some(Instant::now());
-        if world::set_weapon(m, ped, s.weapon) {
-            p.weapon = s.weapon;
-        }
-    }
-    if s.flags & flags::SHOOTING != 0 && s.aim != [0.0; 3] && p.shot_at.is_none_or(|at| at.elapsed() >= SHOT_EVERY) {
-        p.shot_at = Some(Instant::now());
-        world::shoot(m, ped, v3(s.aim), s.weapon);
-    }
+    let firing_at = (s.flags & flags::SHOOTING != 0 && s.aim != [0.0; 3]).then(|| v3(s.aim));
+    arm_and_shoot(m, p, ped, s.weapon, firing_at);
     // Crouching only while standing: a crouch task would end a walk.
     let still = s.flags & (flags::WALKING | flags::RUNNING | flags::SPRINTING) == 0;
     if s.flags & flags::CROUCHING != 0 && s.flags & flags::AIMING == 0 && still {
