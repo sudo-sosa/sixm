@@ -144,7 +144,16 @@ fn each_removal_has_its_own_reason() {
 /// One line in our log, and in the server's while crash reports are on.
 fn tell(m: &Mod, client: &Client, text: String) {
     m.log(&text);
-    if crate::crash::enabled() { client.emit("sixm:stats", vec![format!("ev=npc_why {text}").into()]); }
+    if crate::crash::enabled() { client.emit("sixm:stats", vec![format!("ev=npc_why {}", stats_safe(&text)).into()]); }
+}
+
+/// `text` as the server's `stats` resource will print it. It prints a line
+/// only if all of it is letters, digits, spaces and `_ = . -`
+/// (`apps/sixm-server/resources/stats/server.luau`); these lines have
+/// colons, commas and brackets, so the server's copy of every one of them
+/// was dropped.
+fn stats_safe(text: &str) -> String {
+    text.chars().take(380).map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '=' | '.' | '-' | ' ') { c } else { ' ' }).collect()
 }
 
 struct Mine {
@@ -1095,6 +1104,31 @@ mod tests {
         assert_eq!(ended, [(9, taken)]);
         assert!(npcs.is_shared(kept) && !npcs.is_shared(asked) && !npcs.is_shared(taken));
         assert!(npcs.refresh_owned(&[(7, 1)]).is_empty(), "said once");
+    }
+
+    /// What `apps/sixm-server/resources/stats/server.luau` prints: a string
+    /// under 400 bytes matching `^[%w_=%. %-]+$`.
+    fn stats_prints(line: &str) -> bool {
+        !line.is_empty() && line.len() < 400 && line.bytes().all(|b| b.is_ascii_alphanumeric() || b"_=. -".contains(&b))
+    }
+
+    #[test]
+    fn the_servers_copy_of_a_line_gets_past_its_stats_filter() {
+        let ped = Guid { low: 0xabc, high: 1 };
+        let lines = [
+            format!("npcs: sharing driver ped {ped} model {:x} at {:.1},{:.1},{:.1}", 0xa3d1_20e9_1264_c899_u64, -1204.5, 3.0, 12.25),
+            format!("npcs: object 7 taken back (no_observer) ped {ped} model a3d120e91264c899 after 1.9s"),
+            "npcs: object 7 taken back (unmatched: pending=false known=true clone=false) model a3d120e91264c899".to_string(),
+            format!("npcs: object 7 ended by the server (handed to #2) ped {ped} after 1.9s, 300 m from us"),
+        ];
+        for line in lines {
+            assert!(!stats_prints(&format!("ev=npc_why {line}")), "as written, the server dropped it: {line}");
+            let sent = format!("ev=npc_why {}", stats_safe(&line));
+            assert!(stats_prints(&sent), "{sent}");
+            assert!(sent.contains("a3d120e91264c899") || sent.contains("0000000000000abc"), "{sent}");
+        }
+        assert!(stats_safe("npcs: sharing driver ped x at -1204.5,3.0,12.2").ends_with("at -1204.5 3.0 12.2"));
+        assert!(stats_prints(&format!("ev=npc_why {}", stats_safe(&"x".repeat(1000)))));
     }
 
     #[test]
