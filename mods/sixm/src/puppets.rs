@@ -1921,11 +1921,16 @@ fn retire_ped(m: &Mod, ped: Guid, interrupt_tasks: bool, exit: PedExit) {
     // can extend the grace well beyond RETIRE_FOR. Retired handles remain
     // excluded from adoption; they are not a second simulation authority.
     world::block_events(m, ped, true);
-    if interrupt_tasks && !combat {
-        world::stop(m, ped);
+    let cleared = if interrupt_tasks && !combat {
+        // Once the immediate clear faulted the host refuses it for the run:
+        // the gentle one stands in, as it does for a limp person. Not on the
+        // person it just faulted on, and not when the gentle one was refused
+        // already (the limp guard's stand-in).
+        world::stop(m, ped).is_some()
+            || (gentle_after(crate::native_task_order::last_refusal()) && world::end_tasks(m, ped).is_some())
     } else {
-        world::end_tasks(m, ped);
-    }
+        world::end_tasks(m, ped).is_some()
+    };
     m.call(n::SET_ENTITY_COLLISION, &Args::new().guid(ped).bool(false).bool(false));
     // Re-entry or recovery can bind a new body before the deletion grace
     // expires. Hide only the retiring replica, never a nearby lookalike.
@@ -1936,8 +1941,36 @@ fn retire_ped(m: &Mod, ped: Guid, interrupt_tasks: bool, exit: PedExit) {
         let _ = world::set_coords(m, ped, Vector3::new(at.x, at.y, at.z + 200.0));
     }
     m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(ped).bool(true));
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((ped, Some(Instant::now()), false, None));
+    let now = Instant::now();
+    let grace_from = if cleared { now } else {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            m.log(&format!("puppet: a person taken away with its tasks not ended (no clear answered); its delete waits {} s longer (said once a run)", UNCLEARED_HOLD.as_secs()));
+        }
+        now.checked_add(UNCLEARED_HOLD).unwrap_or(now)
+    };
+    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((ped, Some(grace_from), false, None));
 }
+
+/// How much longer a person whose tasks could not be ended waits before its
+/// delete. Deleted while still walking, the game read on and faulted
+/// (2026-12-09); frozen and without collision, what it had queued drains.
+/// Bounded, not forever: a crowd of undeleted people fills the pool.
+const UNCLEARED_HOLD: Duration = Duration::from_secs(8);
+
+/// Whether the gentle clear is worth asking for after the immediate one came
+/// back unanswered. Not after the first refusal of a native in this run:
+/// that is most likely its fault, on this very person, and a second fault
+/// would get the gentle clear refused for the run too (the limp guard's
+/// stand-in and every gentle call site with it). Not when the one refused was
+/// the gentle stand-in already. With no bookkeeping (the wrapper off): ask.
+fn gentle_after(refused: Option<crate::native_task_order::Refused>) -> bool {
+    refused.is_none_or(|r| !r.first && r.hash != larp_mod_api::natives::CLEAR_PED_TASKS)
+}
+
+#[cfg(test)]
+#[path = "puppets_retire_clear_tests.rs"]
+mod retire_clear_tests;
 
 /// Takes a car away the same way: hidden and frozen now, deleted a little
 /// later, a few at a time. Deleted at once among a burst of others the game's
@@ -2071,7 +2104,7 @@ fn bury(m: &Mod, unloading: bool) {
     for (g, mut hidden, car, proof) in old {
         if car && !crate::story::free(m) && !same_retirement(proof,crate::direct_car::receipt(g)) { continue; }
         let clear = if car { occupied.map(|v| v != Some(g)) } else { Some(true) };
-        let action = disposal(clear, hidden.map(|at| at.elapsed()), deleted, unloading);
+        let action = disposal(clear, hidden.map(|at| Instant::now().saturating_duration_since(at)), deleted, unloading);
         if car && action != Disposal::Wait && !crate::story::free(m) && !story_car(m,g) {
             crate::direct_car::disposition(g,"proof_lost",true);
             continue;
