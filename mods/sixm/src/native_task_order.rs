@@ -4,11 +4,83 @@
 //! the registry. Keep the native lock first, then the registry, then let the
 //! handler acquire entity locks. Do not disable or feed the watchdog here.
 
-use std::sync::{OnceLock, atomic::{AtomicU64, Ordering}};
+use std::cell::Cell;
+use std::sync::{Mutex, OnceLock, atomic::{AtomicU64, Ordering}};
 use larp_mod_api::{Api, VERSION, natives};
 use windows_sys::Win32::System::{LibraryLoader::GetModuleHandleA, Threading::GetCurrentThreadId};
 
 type Invoke = extern "C" fn(u64, *const u64, u32, *mut u64) -> bool;
+/// A call the host came back from without an answer: it refused it or it
+/// faulted. The host refuses a native for the rest of the run once it
+/// faulted, and says so only at the fault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Refused {
+    pub(crate) hash: u64,
+    /// The first refusal of this native in this run: most likely the fault
+    /// itself, on the very entity it was called for.
+    pub(crate) first: bool,
+}
+
+/// Each native refused this run, and those not named in the log yet.
+struct Refusals { seen: Vec<u64>, unsaid: Vec<u64>, named: usize, unnamed: u32 }
+
+impl Refusals {
+    /// Most natives named one by one; more are only counted.
+    const NAMED_MOST: usize = 64;
+    const fn new() -> Self { Self { seen: Vec::new(), unsaid: Vec::new(), named: 0, unnamed: 0 } }
+
+    /// True when this is the first refusal of `hash` in this run.
+    fn note(&mut self, hash: u64) -> bool {
+        if self.seen.contains(&hash) { return false; }
+        self.seen.push(hash);
+        if self.named < Self::NAMED_MOST { self.named += 1; self.unsaid.push(hash); } else { self.unnamed += 1; }
+        true
+    }
+
+    /// The lines not written yet: one per native, once a run.
+    fn lines(&mut self, about: impl Fn(u64) -> String) -> Vec<String> {
+        let mut lines: Vec<String> = self.unsaid.drain(..).map(|hash| format!(
+            "native refused: {} came back unanswered for the first time this run (refused or faulted; the host refuses a native that faulted for the rest of the run; not said again)",
+            about(hash))).collect();
+        if self.unnamed > 0 {
+            lines.push(format!("native refused: {} more natives came back unanswered, not named", self.unnamed));
+            self.unnamed = 0;
+        }
+        lines
+    }
+}
+
+static REFUSALS: Mutex<Refusals> = Mutex::new(Refusals::new());
+
+thread_local! {
+    static LAST: Cell<Option<Refused>> = const { Cell::new(None) };
+}
+
+/// Notes what the host answered `hash`. Done by [`invoke`] for every call it
+/// passes on, so a test host that stands in for it calls this too.
+pub(crate) fn answered(hash: u64, ok: bool) {
+    let refused = (!ok).then(|| Refused { hash, first: REFUSALS.lock().unwrap_or_else(|e| e.into_inner()).note(hash) });
+    LAST.set(refused);
+}
+
+/// How the last call on this thread came back, if the host left it
+/// unanswered. None after an answered call, a call the limp guard held back
+/// itself, or with this wrapper off.
+pub(crate) fn last_refusal() -> Option<Refused> { LAST.get() }
+
+/// Writes the natives refused since the last tick, each once a run. A tick,
+/// not the call: no log line from inside a caller's native work.
+pub(super) fn flush(m: &larp_mod_api::Mod) {
+    let lines = {
+        let Ok(mut refusals) = REFUSALS.try_lock() else { return };
+        if refusals.unsaid.is_empty() && refusals.unnamed == 0 { return; }
+        refusals.lines(|hash| {
+            let name = natives::ALL.iter().find(|(_, _, h)| *h == hash).map_or_else(|| format!("{hash:#018x}"), |(_, name, _)| (*name).to_owned());
+            if m.native_exists(hash) { name } else { format!("{name} (not in this title)") }
+        })
+    };
+    for line in lines { m.log(&line); }
+}
 type LockFn = unsafe extern "system" fn(usize);
 const NATIVE: usize = 0xAAD_44E0;
 const REGISTRY: usize = 0x761_2D90;
@@ -79,6 +151,7 @@ extern "C" fn invoke(hash: u64, args: *const u64, count: u32, out: *mut u64) -> 
     let Some(game) = GAME.get() else { return false };
     // SAFETY: the caller's slots, as the host gets them.
     let given = if args.is_null() { &[][..] } else { unsafe { std::slice::from_raw_parts(args, count as usize) } };
+    LAST.set(None);
     match crate::limp_guard::check(hash, given, || player(*original)) {
         crate::limp_guard::Do::Call => {}
         crate::limp_guard::Do::NotNow => return false,
@@ -88,12 +161,15 @@ extern "C" fn invoke(hash: u64, args: *const u64, count: u32, out: *mut u64) -> 
             return invoke(natives::CLEAR_PED_TASKS, gentle.as_ptr(), 4, out);
         }
     }
-    if !task(hash) { return original(hash, args, count, out); }
-    ordered(
-        || unsafe { Held::enter(*game, game.base + NATIVE) },
-        || unsafe { Held::enter(*game, game.base + REGISTRY) },
-        || original(hash, args, count, out),
-    )
+    let ok = if !task(hash) { original(hash, args, count, out) } else {
+        ordered(
+            || unsafe { Held::enter(*game, game.base + NATIVE) },
+            || unsafe { Held::enter(*game, game.base + REGISTRY) },
+            || original(hash, args, count, out),
+        )
+    };
+    answered(hash, ok);
+    ok
 }
 
 struct Held { game: Game, address: usize, thread: u32, before: u32 }
@@ -154,6 +230,34 @@ mod tests {
         });
         done_rx.recv_timeout(Duration::from_secs(2)).expect("task lock cycle");
         worker.join().unwrap(); setter.join().unwrap();
+    }
+
+    #[test]
+    fn each_refused_native_is_named_once_and_only_its_first_refusal_counts_as_first() {
+        let mut r = Refusals::new();
+        assert!(r.note(natives::CLEAR_PED_TASKS_IMMEDIATELY), "the fault itself");
+        assert!(!r.note(natives::CLEAR_PED_TASKS_IMMEDIATELY), "blocked from then on");
+        assert!(r.note(natives::CLEAR_PED_TASKS));
+        let lines = r.lines(|h| format!("{h:x}"));
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with(&format!("native refused: {:x} ", natives::CLEAR_PED_TASKS_IMMEDIATELY)), "{lines:?}");
+        assert!(!r.note(natives::CLEAR_PED_TASKS));
+        assert!(r.lines(|h| format!("{h:x}")).is_empty(), "said once a run");
+        // A crowd of refused natives costs a bounded number of lines.
+        for hash in 0..200u64 { r.note(hash); }
+        let lines = r.lines(|h| format!("{h:x}"));
+        assert_eq!(lines.len(), Refusals::NAMED_MOST - 2 + 1, "{lines:?}");
+        assert!(lines.last().unwrap().contains("more natives"));
+        assert!(!r.note(150), "counted ones are not first again either");
+    }
+
+    #[test]
+    fn the_last_refusal_is_per_thread_and_cleared_by_an_answer() {
+        answered(natives::GET_ENTITY_COORDS, false);
+        assert_eq!(last_refusal().map(|r| r.hash), Some(natives::GET_ENTITY_COORDS));
+        answered(natives::GET_ENTITY_COORDS, true);
+        assert_eq!(last_refusal(), None);
+        std::thread::spawn(|| assert_eq!(last_refusal(), None)).join().unwrap();
     }
 
     #[repr(C, align(8))]
