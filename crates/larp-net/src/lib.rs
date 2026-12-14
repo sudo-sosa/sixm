@@ -1069,6 +1069,36 @@ mod tests {
         a.look(vec![55]); expect_look(&replacement,ia,&[55]);
     }
 
+    /// What the server's next pass would remove (farther than
+    /// [`server::PED_FAR`] from its sharer, nobody else by it) is not made:
+    /// no object, for nobody.
+    #[test]
+    fn a_share_out_of_its_sharers_reach_makes_no_object() {
+        let (_rt, server, addr) = serve();
+        let a = Client::connect(&addr, "a", Identity::generate().unwrap()).unwrap();
+        let b = Client::connect(&addr, "b", Identity::generate().unwrap()).unwrap();
+        let ia = wait_for(&a, |v| v.players.len() == 1).id.unwrap();
+        let ib = wait_for(&b, |v| v.players.len() == 1).id.unwrap();
+        // Both in one car, and the server knows where.
+        for seq in 1..100 {
+            a.send_state(PlayerState { seq, ..PlayerState::default() });
+            b.send_state(PlayerState { seq, pos: [1.0, 0.0, 0.0], ..PlayerState::default() });
+            if a.view().states.contains_key(&ib) && b.view().states.contains_key(&ia) { break; }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (near, far) = (server::PED_FAR - 40.0, server::PED_FAR + 20.0);
+        a.share(ObjectKind::Ped, 8, [far, 0.0, 0.0], 0.0, 1);
+        a.share(ObjectKind::Vehicle, 9, [0.0, far, 0.0], 0.0, PARKED_TAG | 1);
+        a.share(ObjectKind::Ped, 7, [near, 0.0, 0.0], 0.0, 2);
+        // They are dealt with in the order sent: with the last one there,
+        // the others would be there too.
+        let v = wait_for(&b, |v| v.objects.values().any(|o| o.model == 7));
+        let mut made: Vec<u64> = v.objects.values().map(|o| o.model).collect();
+        made.sort_unstable();
+        assert_eq!(made, [7], "{v:?}");
+        drop(server);
+    }
+
     #[test]
     fn people_left_behind_go_to_whoever_is_by_them() {
         let (_rt, server, addr) = serve();
