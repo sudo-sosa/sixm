@@ -51,7 +51,19 @@ const DEAD_KEEP: Duration = Duration::from_secs(20);
 const MAX_TRAFFIC: usize = 40;
 const MAX_ALL: usize = 90;
 const TRAFFIC_SHARE_RADIUS: f32 = 200.0;
-const MOVING_SHARE_RADIUS: f32 = larp_net::server::RELEVANT;
+/// Vehicles with a driver are looked at within this (m) of our player.
+const MOVING_LOOK_RADIUS: f32 = larp_net::server::RELEVANT;
+/// Room (m) between how far we share and where the server takes a person or
+/// a parked car from its owner again ([`larp_net::server::PED_FAR`]): more
+/// than the two can disagree on the distance.
+pub(crate) const SHARE_MARGIN: f32 = 40.0;
+/// Their drivers are shared within this (m) of our player: short of where
+/// the server takes them from us. Shared as far as they are looked at
+/// (400 m), a driver 280 to 400 m away was removed by the server's next pass
+/// (every 2 s) and shared again by our next look: a new object every 2 s for
+/// as long as it stayed there (one bus driver, 117 objects in 90 s,
+/// 2026-12-13).
+const MOVING_SHARE_RADIUS: f32 = larp_net::server::PED_FAR - SHARE_MARGIN;
 const MAX_NEW_FOOT_PER_SCAN: usize = 6;
 const MAX_NEW_MOVING_PER_SCAN: usize = 4;
 
@@ -799,7 +811,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     let mut cleared = 0;
     let mut new_moving = 0;
     for (far, car, c) in cars {
-        if far > MOVING_SHARE_RADIUS { continue; }
+        if far > MOVING_LOOK_RADIUS { continue; }
         let Some(driver) = traffic_driver(m, car, player).filter(|&d| !is_shared(d)) else { continue };
         let Some(model) = world::model_of(m, driver) else { continue };
         if game::coords(m, driver).is_some_and(|at| puppets::pending_player_ped(driver, model, at)) {
@@ -830,7 +842,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             continue;
         }
         let (driving, all) = with(|s| (s.mine.values().filter(|x| x.driving).count(), s.mine.len() + s.pending.len()));
-        if !seen_by_others(c) || world::is_dead(m, driver) {
+        if far > MOVING_SHARE_RADIUS || !seen_by_others(c) || world::is_dead(m, driver) {
             continue;
         }
         if driving >= MAX_TRAFFIC || all >= MAX_ALL || new_moving >= MAX_NEW_MOVING_PER_SCAN {
@@ -974,6 +986,54 @@ mod tests {
         assert!(no_observer(at, [far].into_iter()));
         assert!(!no_observer(at, [far, (near, OBSERVER_GRACE)].into_iter()));
         assert!(no_observer(at, [(near, OBSERVER_GRACE + Duration::from_millis(1))].into_iter()));
+    }
+
+    /// One driver over 30 s of looks, first `start` m from its sharer and
+    /// moving off at `speed` m/s (toward it if negative), with nobody else by
+    /// it. At each look ([`SCAN_EVERY`]) we share it if it is in reach and not
+    /// shared (`tick`). The server's pass, every 2 s, takes away what is
+    /// farther than `PED_FAR` from its owner (`larp_net::server::keep`),
+    /// where its distance and ours may differ by up to `ODDS` m, and we
+    /// forget it (`refresh_owned`). The objects made.
+    fn objects_made_for_a_driver(start: f32, speed: f32) -> u32 {
+        const ODDS: f32 = 30.0;
+        let (mut far, mut shared, mut made) = (start, false, 0);
+        for look in 1..=60 {
+            if !shared && far <= MOVING_SHARE_RADIUS {
+                shared = true;
+                made += 1;
+            }
+            // Every fourth look, the server's pass.
+            if look % 4 == 0 && far + ODDS > larp_net::server::PED_FAR {
+                shared = false;
+            }
+            far = (far + speed * SCAN_EVERY.as_secs_f32()).max(0.0);
+        }
+        made
+    }
+
+    #[test]
+    fn a_driver_is_not_shared_where_the_server_takes_it_away() {
+        // Standing 280 to 400 m away it was shared, removed within 2 s and
+        // shared again, a new object every 2 s (2026-12-13); driving off, it
+        // was shared again after each removal until past 400 m.
+        for speed in [0.0, 30.0, -30.0] {
+            for start in (0..=500).step_by(5) {
+                let made = objects_made_for_a_driver(start as f32, speed);
+                assert!(made <= 1, "a driver first {start} m away, moving off at {speed} m/s, was shared {made} times in 30 s");
+            }
+        }
+        // In reach: once, and kept.
+        for start in [10.0, 200.0, MOVING_SHARE_RADIUS] {
+            assert_eq!(objects_made_for_a_driver(start, 0.0), 1, "{start} m");
+        }
+    }
+
+    #[test]
+    fn every_share_reach_stays_short_of_the_servers_take_away() {
+        for reach in [SHARE_RADIUS, TRAFFIC_SHARE_RADIUS, MOVING_SHARE_RADIUS, crate::parked::SHARE] {
+            assert!(reach + SHARE_MARGIN <= larp_net::server::PED_FAR, "shared to {reach} m, taken away at {} m", larp_net::server::PED_FAR);
+        }
     }
 
     #[test]
