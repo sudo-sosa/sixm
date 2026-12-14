@@ -113,7 +113,31 @@ pub fn running() -> Vec<(u32, Guid)> {
     with(|s| s.mine.iter().filter(|(_, x)| x.dead_since.is_none() && x.remove_requested.is_none()).map(|(id, x)| (*id, x.guid)).collect())
 }
 
+/// Why one of our shared NPCs is taken back, first match wins (private
+/// diagnostic: a person shared and taken back every 2 s ran before both
+/// crashes of 2026-12-13, and nothing said which of these it was).
+fn why_remove(unwanted: bool, stale: bool, riding: bool) -> Option<&'static str> {
+    if unwanted { Some("no_observer") } else if stale { Some("dead_too_long") } else if riding { Some("riding_not_driving") } else { None }
+}
+
+#[test]
+fn each_removal_has_its_own_reason() {
+    assert_eq!(why_remove(false, false, false), None);
+    assert_eq!(why_remove(true, false, false), Some("no_observer"));
+    assert_eq!(why_remove(false, true, false), Some("dead_too_long"));
+    assert_eq!(why_remove(false, false, true), Some("riding_not_driving"));
+    assert_eq!(why_remove(true, true, true), Some("no_observer"));
+}
+
+/// One line in our log, and in the server's while crash reports are on.
+fn tell(m: &Mod, client: &Client, text: String) {
+    m.log(&text);
+    if crate::crash::enabled() { client.emit("sixm:stats", vec![format!("ev=npc_why {text}").into()]); }
+}
+
 struct Mine {
+    /// When it became ours (shared or handed over).
+    since: Instant,
     /// It was driving when last sent.
     driving: bool,
     guid: Guid,
@@ -579,9 +603,13 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             // Object id + source appearance, not a reused tag or recycled local handle.
             let Some(actual)=world::model_of(m,guid) else {continue};
             if actual==0 {continue}
-            if actual!=object.model { client.remove_object(*id); continue; }
+            if actual!=object.model {
+                tell(m, client, format!("npcs: object {id} taken back (model_changed) ped {guid} model {actual:x} shared as {:x}", object.model));
+                client.remove_object(*id);
+                continue;
+            }
             with(|s|s.pending.remove(tag));
-            with(|s| s.mine.insert(*id, Mine { driving: false, guid, last_sent: None, dead_since: None, remove_requested: None, looks_sender: Default::default() }));
+            with(|s| s.mine.insert(*id, Mine { since: Instant::now(), driving: false, guid, last_sent: None, dead_since: None, remove_requested: None, looks_sender: Default::default() }));
             continue;
         }
         // Handed to us (its owner left): our clone is the real one now.
@@ -605,7 +633,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
                 }
                 world::release(m, guid);
                 with(|s| {
-                    s.mine.insert(*id, Mine { driving: false, guid, last_sent: None, dead_since: None, remove_requested: None, looks_sender: Default::default() });
+                    s.mine.insert(*id, Mine { since: Instant::now(), driving: false, guid, last_sent: None, dead_since: None, remove_requested: None, looks_sender: Default::default() });
                     s.taken += 1;
                 });
                 m.log(&format!("npcs: object {id} handed to us; its clone runs on its own now"));
@@ -614,6 +642,8 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
                 if let Some(car) = made {
                     puppets::retire_car(m, car);
                 }
+                tell(m, client, format!("npcs: object {id} taken back (unmatched: pending={} known={known} clone={}) model {:x}",
+                    pending.is_some(), ped.is_some(), object.model));
                 client.remove_object(*id);
             }
         }
@@ -623,20 +653,23 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     with(|s| s.pending.retain(|_, (_, at, ..)| at.elapsed() < PENDING_WAIT));
 
     let start = with(|s| *s.start.get_or_insert(now));
-    let mine: Vec<_> = with(|s| s.mine.iter().map(|(id, x)| (*id, x.guid, x.last_sent, x.dead_since, x.remove_requested)).collect());
-    let request_remove = |id| {
+    let mine: Vec<_> = with(|s| s.mine.iter().map(|(id, x)| (*id, x.guid, x.last_sent, x.dead_since, x.remove_requested, x.since)).collect());
+    let request_remove = |id: u32, g: Guid, since: Instant, why: &str| {
         if with(|s| s.mine.get_mut(&id).is_some_and(|mine| mine.ask_remove(now))) {
+            let model = world::model_of(m, g).map_or_else(|| "?".to_string(), |v| format!("{v:x}"));
+            tell(m, client, format!("npcs: object {id} taken back ({why}) ped {g} model {model} after {:.1}s",
+                now.saturating_duration_since(since).as_secs_f32()));
             client.remove_object(id);
         }
     };
-    for (id, g, last_sent, dead_since, removing) in mine {
+    for (id, g, last_sent, dead_since, removing, since) in mine {
         if removing.is_some() {
-            request_remove(id);
+            request_remove(id, g, since, "retry");
             continue;
         }
         match world::existence(m, g) {
             Some(false) => {
-                request_remove(id);
+                request_remove(id, g, since, "ped_gone");
                 continue;
             }
             None => continue,
@@ -655,8 +688,8 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         let riding = car.is_some_and(|c| !traffic() || world::ped_in_seat(m, c, -1).is_some_and(|d| d != g));
         // Distance-based migration belongs to the server. Removing an NPC
         // earlier here would also remove it for an observer right beside it.
-        if unwanted || stale || riding {
-            request_remove(id);
+        if let Some(why) = why_remove(unwanted, stale, riding) {
+            request_remove(id, g, since, why);
             continue;
         }
         if dead && dead_since.is_none() {
@@ -753,7 +786,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             // The replication budget is not a reason to clear local scenery.
             continue;
         }
-        share(client, g, model, c, world::heading(m, g).unwrap_or(0.0), now);
+        share(m, client, "foot", g, model, c, world::heading(m, g).unwrap_or(0.0), now);
         new_foot += 1;
     }
     if !traffic() {
@@ -803,12 +836,13 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         if driving >= MAX_TRAFFIC || all >= MAX_ALL || new_moving >= MAX_NEW_MOVING_PER_SCAN {
             continue;
         }
-        share(client, driver, model, c, world::heading(m, car).unwrap_or(0.0), now);
+        share(m, client, "driver", driver, model, c, world::heading(m, car).unwrap_or(0.0), now);
         new_moving += 1;
     }
 }
 
-fn share(client: &Client, g: Guid, model: u64, c: Vector3, heading: f32, now: Instant) {
+fn share(m: &Mod, client: &Client, kind: &str, g: Guid, model: u64, c: Vector3, heading: f32, now: Instant) {
+    tell(m, client, format!("npcs: sharing {kind} ped {g} model {model:x} at {:.1},{:.1},{:.1}", c.x, c.y, c.z));
     let tag = with(|s| {
         s.next_tag = s.next_tag.wrapping_add(1).max(1);
         s.pending.insert(s.next_tag, (g, now, model, [c.x,c.y,c.z]));
@@ -918,7 +952,7 @@ mod tests {
         let now = Instant::now();
         let guid = Guid { low: 123, high: 1 };
         let mut npcs = Npcs::default();
-        npcs.mine.insert(7, Mine {
+        npcs.mine.insert(7, Mine { since: Instant::now(),
             driving: false, guid, last_sent: None, dead_since: None, remove_requested: None,
             looks_sender: Default::default(),
         });
