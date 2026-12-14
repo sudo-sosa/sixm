@@ -339,6 +339,8 @@ struct ObjectWindow {
     share_zero_tag: [u64; 2],
     share_nonfinite: [u64; 2],
     share_follower_overlap: [u64; 2],
+    /// Shares refused because the sweep would drop them at once.
+    share_far: [u64; 2],
     transferred: [u64; 2],
     removed: [u64; 2],
     // Accepted object-state packets, not counts of unique entities.
@@ -1579,6 +1581,15 @@ fn follower_ambient_overlap(follower: [f32; 3], leader: [f32; 3], at: [f32; 3]) 
         && (leader[2] - at[2]).abs() < 6.0
 }
 
+/// A person or parked car shared farther than [`PED_FAR`] from its sharer
+/// would be dropped by the next sweep without a word, and shared again on the
+/// sharer's next look: every ~2 s, with every other game making and retiring
+/// a copy each round (clients sharing out to [`RELEVANT`], 2026-12-13).
+/// Refused instead. An unknown sharer position refuses nothing.
+fn beyond_kept(sharer: Option<[f32; 3]>, at: [f32; 3]) -> bool {
+    sharer.is_some_and(|p| dist(p, at) > PED_FAR)
+}
+
 fn follows_ambient_at(h: &Hub, id: u32, at: [f32; 3]) -> bool {
     if h.own_peds { return false; }
     let Some(follower) = h.peers.get(&id) else { return false; };
@@ -1615,6 +1626,10 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
             }
             if (kind == ObjectKind::Ped || parked) && follows_ambient_at(&h, id, pos) {
                 bump(&mut h.object_window.share_follower_overlap, kind);
+                return (String::new(), None);
+            }
+            if (kind == ObjectKind::Ped || parked) && beyond_kept(h.peers.get(&id).and_then(|p| p.pos), pos) {
+                bump(&mut h.object_window.share_far, kind);
                 return (String::new(), None);
             }
             let oid = h.next_object;
@@ -2501,6 +2516,18 @@ mod object_window_tests {
         assert!(!follower_ambient_overlap(f, l, [1.0, 0.0, 6.0]));
         assert!(!follower_ambient_overlap(f, [10.0, 0.0, 6.0], [1.0, 0.0, 0.0]));
         assert!(!follower_ambient_overlap(f, [85.0, 0.0, 0.0], [10.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn a_share_the_sweep_would_drop_is_refused() {
+        let me = [0.0, 0.0, 0.0];
+        // The old client radius: shared, dropped, shared again.
+        assert!(beyond_kept(Some(me), [RELEVANT, 0.0, 0.0]));
+        assert!(beyond_kept(Some(me), [PED_FAR + 1.0, 0.0, 0.0]));
+        // Whatever is kept stays shareable.
+        assert!(!beyond_kept(Some(me), [PED_FAR - 1.0, 0.0, 0.0]));
+        assert!(!beyond_kept(Some(me), [0.0, 30.0, 0.0]));
+        assert!(!beyond_kept(None, [RELEVANT, 0.0, 0.0]));
     }
 
     #[test]
