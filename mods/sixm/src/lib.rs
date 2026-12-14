@@ -300,7 +300,13 @@ fn main(m: Mod) {
     m.on_unload(microphones::stop);
     voice::start(&m);
     m.on_unload(voice::stop);
-    if native_task_order::active() { m.log("native task order: native lock -> task registry -> entity"); }
+    m.log(&format!("sixm build {} commit {}", update::BUILD, update::COMMIT));
+    if native_task_order::active() {
+        m.log("native task order: native lock -> task registry -> entity");
+        limp_guard::say_lookups(&m);
+    } else {
+        m.log("limp-guard: off (native task order not active on this title)");
+    }
     crashfix::apply(&m);
     live_pause::start(&m);
     m.on_unload(live_pause::stop);

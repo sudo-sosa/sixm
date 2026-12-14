@@ -1,6 +1,39 @@
-use std::{env, fs, path::PathBuf};
+use std::{env, fs, path::PathBuf, process::Command};
+
+/// `git` in this package's folder, its trimmed answer if it gave one.
+fn git(args: &[&str]) -> Option<String> {
+    let dir = env::var_os("CARGO_MANIFEST_DIR")?;
+    let out = Command::new("git").args(args).current_dir(dir).output().ok()?;
+    let text = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+    (out.status.success() && !text.is_empty()).then_some(text)
+}
+
+/// The commit this is built from, for the startup line: every private
+/// build says the same BUILD. `SIXM_COMMIT` overrides it; a tree with no git
+/// says "unknown".
+fn commit() -> String {
+    println!("cargo:rerun-if-env-changed=SIXM_COMMIT");
+    if let Some(given) = env::var("SIXM_COMMIT").ok().filter(|c| !c.trim().is_empty()) {
+        return given.trim().to_owned();
+    }
+    let Some(head) = git(&["rev-parse", "--short=12", "HEAD"]).filter(|c| c.chars().all(|c| c.is_ascii_hexdigit())) else {
+        return "unknown".into();
+    };
+    // Built again when this checkout's HEAD moves: its HEAD file for a
+    // checkout, its HEAD log for a commit, reset or rebase. Only files that
+    // are there: a missing one would run this script on every build.
+    for name in ["HEAD", "logs/HEAD"] {
+        if let Some(path) = git(&["rev-parse", "--git-path", name]) {
+            let path = PathBuf::from(path);
+            let path = if path.is_absolute() { path } else { PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default()).join(path) };
+            if path.is_file() { println!("cargo:rerun-if-changed={}", path.display()); }
+        }
+    }
+    head
+}
 
 fn main() {
+    println!("cargo:rustc-env=SIXM_COMMIT={}", commit());
     if env::var_os("CARGO_CFG_WINDOWS").is_some() {
         println!("cargo:rerun-if-changed=src/rig/direct.c");
         cc::Build::new()
