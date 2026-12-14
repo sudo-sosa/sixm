@@ -249,13 +249,10 @@ pub fn select_remote_radio_targets(
     let mut eligible: Vec<RemoteRadioTarget> = sources
         .iter()
         .filter_map(|s| {
-            if s.peer == me || s.owned_by_local || !s.sender_is_driver || s.recv_age > RADIO_STALE {
+            if why_not_applied(me, local_driver_veh, owned_or_controlled, s).is_some() {
                 return None;
             }
             let guid = s.guid?;
-            if local_driver_veh == Some(guid) || owned_or_controlled.contains(&guid) {
-                return None;
-            }
             Some(RemoteRadioTarget {
                 target: s.target,
                 peer: s.peer,
@@ -276,6 +273,60 @@ pub fn select_remote_radio_targets(
     let mut seen_guids: HashSet<Guid> = HashSet::new();
     eligible.retain(|t| seen_guids.insert(t.guid));
     eligible
+}
+
+/// Why a received radio state is not applied to its car, or `None` when it
+/// may be: the filter of [`select_remote_radio_targets`], named for the log.
+pub fn why_not_applied(
+    me: u32,
+    local_driver_veh: Option<Guid>,
+    owned_or_controlled: &HashSet<Guid>,
+    s: &RemoteRadioSource,
+) -> Option<&'static str> {
+    if s.peer == me {
+        return Some("we sent it");
+    }
+    if s.owned_by_local {
+        return Some("the car is ours");
+    }
+    if !s.sender_is_driver {
+        return Some("its sender is not the driver");
+    }
+    if s.recv_age > RADIO_STALE {
+        return Some("it is stale");
+    }
+    let Some(guid) = s.guid else {
+        return Some("the car has no copy here");
+    };
+    if local_driver_veh == Some(guid) {
+        return Some("we drive the car");
+    }
+    if owned_or_controlled.contains(&guid) {
+        return Some("we own the car");
+    }
+    None
+}
+
+/// Which sends the diagnostic tells: every change of what we send for the
+/// car we sit in, and every change to or from ON for any other car we own.
+/// Heartbeats tell nothing. A state is `(sitting in it, enabled, station)`.
+pub fn send_worth_logging(prev: Option<(bool, bool, u32)>, now: (bool, bool, u32)) -> bool {
+    prev != Some(now) && (now.0 || now.1 || prev.is_some_and(|p| p.0 || p.1))
+}
+
+/// The one line a run gets about whether radio sync is active: `None` when
+/// this game build's radio code did not match (the capability check).
+pub fn sync_line(flags: Option<&[(&str, bool)]>) -> String {
+    match flags {
+        None => "radio: sync off: this game build's radio code did not match; nothing is sent or applied".to_owned(),
+        Some(flags) => {
+            let parts: Vec<String> = flags
+                .iter()
+                .map(|(name, ok)| format!("{name}={}", u8::from(*ok)))
+                .collect();
+            format!("radio: sync on ({})", parts.join(" "))
+        }
+    }
 }
 
 /// Whether `station_hash` names a concrete station (not zero, `"OFF"`, or the
@@ -423,6 +474,9 @@ pub struct RadioApply {
     pub last_apply_ms: Option<f64>,
     pub was_passenger: bool,
     pub post_exit_until_ms: f64,
+    /// Why the last push was planned, for the log: `driver changed`,
+    /// `re-verify` (the periodic push over a local change), `exit grace`.
+    pub why: &'static str,
 }
 
 impl RadioApply {
@@ -467,6 +521,7 @@ impl RadioApply {
             self.applied_enabled = Some(want_on);
             self.applied_station = want_station;
             self.last_apply_ms = Some(now_ms);
+            self.why = "exit grace";
             return if want_on {
                 RadioEmitterAction::TuneOn(want_station)
             } else {
@@ -477,6 +532,7 @@ impl RadioApply {
             if !peer_limiter.allow(now_ms) {
                 return RadioEmitterAction::None;
             }
+            self.why = if desired_changed { "driver changed" } else { "re-verify" };
             self.applied_enabled = Some(want_on);
             self.applied_station = want_station;
             self.last_apply_ms = Some(now_ms);
@@ -687,6 +743,10 @@ struct RadioState {
     stations: Vec<(u32, RadioTrackState)>,
     warned_mask: u32,
     log_window: Option<(Instant, u32)>,
+    /// Silent gates already told this session, one line per reason.
+    gates_told: HashSet<String>,
+    /// What was last told about each send (see [`send_worth_logging`]).
+    sends_told: HashMap<EntityRef, (bool, bool, u32)>,
 }
 
 impl Default for RadioState {
@@ -704,6 +764,8 @@ impl Default for RadioState {
             stations: Vec::new(),
             warned_mask: 0,
             log_window: None,
+            gates_told: HashSet::new(),
+            sends_told: HashMap::new(),
         }
     }
 }
@@ -714,6 +776,14 @@ impl RadioState {
         if self.warned_mask & mask == 0 {
             self.warned_mask |= mask;
             logs.push(format!("radio: {msg}"));
+        }
+    }
+
+    /// Tells a silent gate once per reason per session, with what it saw.
+    fn gate(&mut self, logs: &mut Vec<String>, reason: &str, detail: impl FnOnce() -> String) {
+        if !self.gates_told.contains(reason) {
+            self.gates_told.insert(reason.to_owned());
+            logs.push(format!("radio: {reason} ({})", detail()));
         }
     }
 
@@ -1230,9 +1300,53 @@ mod engine {
     }
 }
 
+/// Says once per run whether radio sync is active on this game build.
+#[cfg(windows)]
+fn announce_sync(m: &Mod, caps: Option<engine::Caps>) {
+    static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let flags = caps.map(|c| {
+        [
+            ("send", c.read_ok),
+            ("receive", c.emitter_ok),
+            ("track", c.track_read_ok),
+            ("length", c.track_dur_ok),
+            ("seek", c.track_seek_ok),
+            ("force", c.track_force_ok),
+            ("clock", c.track_clock_ok),
+        ]
+    });
+    m.log(&sync_line(flags.as_ref().map(|f| &f[..])));
+}
+
+/// `ON station 0x...` or `OFF`, for the log.
+fn radio_words(r: &VehicleRadio) -> String {
+    if r.enabled() {
+        format!("ON station {:#010x}", r.station_hash)
+    } else {
+        "OFF".to_owned()
+    }
+}
+
+/// The emitter fields a send was read from, for the log.
+#[cfg(windows)]
+fn emitter_words(r: &engine::EmitterRead) -> String {
+    if r.em == 0 {
+        return "none".to_owned();
+    }
+    format!(
+        "on={} active={:#010x} tuned={:#010x} retune={}",
+        r.on, r.active_hash, r.tuned_hash, r.retune_state
+    )
+}
+
 #[cfg(windows)]
 fn tick_windows(m: &Mod, client: &Client, view: &View, me: u32, now: Instant) {
-    let Some(caps) = engine::caps() else {
+    let caps = engine::caps();
+    announce_sync(m, caps);
+    let Some(caps) = caps else {
         return;
     };
 
@@ -1247,6 +1361,14 @@ fn tick_windows(m: &Mod, client: &Client, view: &View, me: u32, now: Instant) {
         (Some(p), Some(v)) => world::seat_occupant(m, v, -1) == Some(Some(p)),
         _ => false,
     };
+    let seat = match (cur_veh, at_wheel) {
+        (Some(_), true) => "driver",
+        (Some(_), false) => "rider",
+        (None, _) => "none",
+    };
+    // Silent gates seen before the native lock, told inside it with the
+    // radio manager's driver byte.
+    let mut gate_events: Vec<(String, String)> = Vec::new();
 
     // 1. Owned/controlled vehicles: never let remote radio touch any of these,
     // and sample the ones we are authoritative for.
@@ -1258,10 +1380,17 @@ fn tick_windows(m: &Mod, client: &Client, view: &View, me: u32, now: Instant) {
         owned_or_controlled.insert(v);
         match objects::object_id_for_vehicle(v) {
             Some(oid) => {
-                if view.objects.get(&oid).is_some_and(|o| o.owner == me)
-                    && seen_send_guids.insert(v)
-                {
+                let owner = view.objects.get(&oid).map(|o| o.owner);
+                if owner == Some(me) && seen_send_guids.insert(v) {
                     owned_sources.push((EntityRef::Object(oid), v));
+                } else if owner != Some(me) {
+                    gate_events.push((
+                        "not sending: we drive a shared car we do not own".to_owned(),
+                        format!(
+                            "object {oid}, owner {}",
+                            owner.map_or("unlisted".to_owned(), |o| format!("#{o}"))
+                        ),
+                    ));
                 }
             }
             None => {
@@ -1290,6 +1419,10 @@ fn tick_windows(m: &Mod, client: &Client, view: &View, me: u32, now: Instant) {
         }
         // Never publish radio for a shared car while sitting in it as passenger.
         if cur_veh == Some(g) && !at_wheel {
+            gate_events.push((
+                "not sending: we ride in a car we own (its driver decides)".to_owned(),
+                format!("object {oid}"),
+            ));
             continue;
         }
         if seen_send_guids.insert(g) {
@@ -1382,6 +1515,34 @@ fn tick_windows(m: &Mod, client: &Client, view: &View, me: u32, now: Instant) {
         &owned_or_controlled,
         &remote_candidates,
     );
+    if let Some(cv) = cur_veh
+        && !at_wheel
+        && !remote_inputs.iter().any(|t| t.guid == cv)
+    {
+        match remote_candidates.iter().find(|s| s.guid == Some(cv)) {
+            Some(s) => {
+                if let Some(why) =
+                    why_not_applied(me, local_driver_veh, &owned_or_controlled, s)
+                {
+                    gate_events.push((
+                        format!("not applying to the car we ride in: {why}"),
+                        format!("{} from #{}", s.target, s.peer),
+                    ));
+                }
+            }
+            None => {
+                if let Some(oid) = objects::object_id_for_vehicle(cv)
+                    && let Some(o) = view.objects.get(&oid)
+                    && o.owner != me
+                {
+                    gate_events.push((
+                        "not applying to the car we ride in: nothing received".to_owned(),
+                        format!("object {oid}, owner #{}", o.owner),
+                    ));
+                }
+            }
+        }
+    }
 
     let mut outgoing: Vec<(EntityRef, u32, VehicleRadio)> = Vec::new();
     let mut logs: Vec<String> = Vec::new();
@@ -1395,6 +1556,7 @@ fn tick_windows(m: &Mod, client: &Client, view: &View, me: u32, now: Instant) {
         // Prune send trackers for vehicles we no longer drive/own.
         let active_owned: HashSet<EntityRef> = owned_sources.iter().map(|(t, _)| *t).collect();
         st.send_trackers.retain(|t, _| active_owned.contains(t));
+        st.sends_told.retain(|t, _| active_owned.contains(t));
         // Prune apply states for remote cars no longer present.
         let active_remote: HashSet<EntityRef> = remote_inputs.iter().map(|c| c.target).collect();
         st.apply_states.retain(|t, _| active_remote.contains(t));
@@ -1403,18 +1565,40 @@ fn tick_windows(m: &Mod, client: &Client, view: &View, me: u32, now: Instant) {
         st.peer_track_forces.retain(|pid, _| view.players.contains_key(pid));
 
         let _ = crate::pool::with_native_lock(|base| {
+            // Plain reads (ReadProcessMemory): the radio manager and its
+            // "local player drives" byte, for the receive gate and the log.
+            let radio_mgr = engine::read_mem::<usize>(base + engine::RVA_G_RADIO_AUDIO_ENTITY)
+                .filter(|&p| p >= engine::USER_MIN_ADDR);
+            let driver_byte = radio_mgr
+                .and_then(|r| engine::read_mem::<u8>(r + engine::RADIO_MGR_IS_DRIVER_OFF));
+            let ctx = format!(
+                "seat={seat}, driver_byte={}",
+                driver_byte.map_or("unread".to_owned(), |b| b.to_string())
+            );
+            for (reason, detail) in gate_events {
+                st.gate(&mut logs, &reason, || format!("{detail}, {ctx}"));
+            }
+
             // Send path: sample our owned/driven vehicles directly.
             if caps.read_ok {
                 let mut reads: Vec<(EntityRef, Option<VehicleRadio>)> = Vec::new();
+                let mut raws: Vec<(EntityRef, engine::EmitterRead)> = Vec::new();
                 for &(target, guid) in &owned_sources {
                     // SAFETY: native lock held on game thread; `caps()` verified entry bytes.
                     let Some(veh) = (unsafe { engine::resolve_vehicle(base, guid) }) else {
+                        st.gate(&mut logs, "not sending: a car we own did not resolve", || {
+                            format!("{target}, {ctx}")
+                        });
                         continue;
                     };
-                    reads.push((target, unsafe {
-                        engine::read_vehicle_radio(base, caps, veh)
+                    let read = unsafe { engine::read_vehicle_radio(base, caps, veh) };
+                    match read {
+                        Some((_, raw)) => raws.push((target, raw)),
+                        None => st.gate(&mut logs, "not sending: a car we own has no radio", || {
+                            format!("{target}, {ctx}")
+                        }),
                     }
-                    .map(|(radio, _)| radio)));
+                    reads.push((target, read.map(|(radio, _)| radio)));
                 }
                 let picked = pick_radio_sends(
                     &mut st.send_trackers,
@@ -1425,6 +1609,26 @@ fn tick_windows(m: &Mod, client: &Client, view: &View, me: u32, now: Instant) {
                     now_ms,
                 );
                 for (target, radio) in picked {
+                    let sitting = Some(target) == occupied;
+                    let told = (sitting, radio.enabled(), radio.station_hash);
+                    let prev = st.sends_told.insert(target, told);
+                    if send_worth_logging(prev, told) {
+                        let raw = raws
+                            .iter()
+                            .find(|(t, _)| *t == target)
+                            .map(|&(_, r)| r)
+                            .unwrap_or_default();
+                        st.log_rate_limited(
+                            now,
+                            &mut logs,
+                            format!(
+                                "sent {target} {} (sitting={sitting}, track={}, {ctx}, emitter: {})",
+                                radio_words(&radio),
+                                u8::from(radio.has_track()),
+                                emitter_words(&raw),
+                            ),
+                        );
+                    }
                     st.seq = crate::net::rising_seq(st.seq);
                     outgoing.push((target, st.seq, radio));
                 }
@@ -1447,20 +1651,18 @@ fn tick_windows(m: &Mod, client: &Client, view: &View, me: u32, now: Instant) {
                 );
                 return;
             }
-            let Some(radio_mgr) =
-                engine::read_mem::<usize>(base + engine::RVA_G_RADIO_AUDIO_ENTITY)
-                    .filter(|&p| p >= engine::USER_MIN_ADDR)
-            else {
+            let Some(radio_mgr) = radio_mgr else {
+                st.gate(&mut logs, "not applying: the radio manager did not read", || {
+                    ctx.clone()
+                });
                 return;
             };
 
             let cur_veh_ptr = cur_veh
                 .and_then(|g| unsafe { engine::resolve_vehicle(base, g) })
                 .unwrap_or(0);
-            let is_local_driver =
-                engine::read_mem::<u8>(radio_mgr + engine::RADIO_MGR_IS_DRIVER_OFF).unwrap_or(0)
-                    != 0
-                    || (cur_veh_ptr >= engine::USER_MIN_ADDR && at_wheel);
+            let is_local_driver = driver_byte.unwrap_or(0) != 0
+                || (cur_veh_ptr >= engine::USER_MIN_ADDR && at_wheel);
 
             // SAFETY: entry bytes verified in `caps()`; native lock held on game thread.
             let find_station: extern "system" fn(usize, u32) -> usize =
@@ -1477,31 +1679,53 @@ fn tick_windows(m: &Mod, client: &Client, view: &View, me: u32, now: Instant) {
             // Step A: per-car priority-4 emitter sync.
             for input in &remote_inputs {
                 let Some(entity) = (unsafe { engine::resolve_vehicle(base, input.guid) }) else {
+                    st.gate(&mut logs, "not applying: a remote car did not resolve", || {
+                        format!("{}, {ctx}", input.target)
+                    });
                     continue;
                 };
                 if is_local_driver && entity == cur_veh_ptr {
+                    if !at_wheel {
+                        st.gate(
+                            &mut logs,
+                            "not applying to the car we sit in: the radio manager's driver byte is set",
+                            || format!("{}, {ctx}", input.target),
+                        );
+                    }
                     continue;
                 }
                 if !unsafe { engine::veh_has_radio(base, entity) } {
+                    st.gate(&mut logs, "not applying: a remote car has no radio", || {
+                        format!("{}, {ctx}", input.target)
+                    });
                     continue;
                 }
                 let Some((_, local_enabled, local_station, _, _)) =
                     (unsafe { engine::read_emitter_radio_state(base, entity) })
                 else {
+                    st.gate(&mut logs, "not applying: a remote car's emitter did not read", || {
+                        format!("{}, {ctx}", input.target)
+                    });
                     continue;
                 };
+                let local = if local_enabled {
+                    format!("ON {local_station:#010x}")
+                } else {
+                    "OFF".to_owned()
+                };
                 let is_passenger = cur_veh == Some(input.guid) && !at_wheel && !is_local_driver;
-                let action = {
+                let (action, why) = {
                     let limiter = st.peer_retunes.entry(input.peer).or_default();
                     let apply = st.apply_states.entry(input.target).or_default();
-                    apply.plan_emitter(
+                    let action = apply.plan_emitter(
                         &input.desired,
                         local_enabled,
                         local_station,
                         is_passenger,
                         now_ms,
                         limiter,
-                    )
+                    );
+                    (action, apply.why)
                 };
                 match action {
                     RadioEmitterAction::TuneOn(st_hash) => {
@@ -1524,11 +1748,19 @@ fn tick_windows(m: &Mod, client: &Client, view: &View, me: u32, now: Instant) {
                                     now,
                                     &mut logs,
                                     format!(
-                                        "applied {} ON station {st_hash:#010x} (passenger={is_passenger}, ok={ok})",
+                                        "applied {} ON station {st_hash:#010x} (passenger={is_passenger}, ok={ok}, why={why}, local={local}, {ctx})",
                                         input.target
                                     ),
                                 );
+                            } else {
+                                st.gate(&mut logs, "not applying: a copy's emitter did not open", || {
+                                    format!("{}, {ctx}", input.target)
+                                });
                             }
+                        } else {
+                            st.gate(&mut logs, "not applying: a station was not found here", || {
+                                format!("station {st_hash:#010x}, {}, {ctx}", input.target)
+                            });
                         }
                     }
                     RadioEmitterAction::TurnOff => {
@@ -1548,10 +1780,14 @@ fn tick_windows(m: &Mod, client: &Client, view: &View, me: u32, now: Instant) {
                                 now,
                                 &mut logs,
                                 format!(
-                                    "applied {} OFF (passenger={is_passenger}, ok={ok})",
+                                    "applied {} OFF (passenger={is_passenger}, ok={ok}, why={why}, local={local}, {ctx})",
                                     input.target
                                 ),
                             );
+                        } else {
+                            st.gate(&mut logs, "not applying: a copy's emitter did not open", || {
+                                format!("{}, {ctx}", input.target)
+                            });
                         }
                     }
                     RadioEmitterAction::None => {}
@@ -1960,6 +2196,111 @@ mod tests {
         let no_track = normalize_radio_reading(true, 0x5869_FB39, None);
         assert!(no_track.enabled() && !no_track.has_track());
         assert_eq!(no_track.station_hash, 0x5869_FB39);
+    }
+
+    /// Player 2's log (2026-12-13): riding in a car whose driver's radio read
+    /// OFF, "applied object N OFF (passenger=true)" about every 2 s. Each push
+    /// now says it was the re-verify, over the rider's own radio.
+    #[test]
+    fn a_push_over_the_riders_own_radio_is_told_as_the_reverify() {
+        let mut apply = RadioApply::default();
+        let mut limiter = PeerRetuneLimiter::default();
+        let off = VehicleRadio::default();
+        // The driver's OFF arrives while our copy plays: a change, applied.
+        assert_eq!(
+            apply.plan_emitter(&off, true, 0xCAFE, true, 100.0, &mut limiter),
+            RadioEmitterAction::TurnOff
+        );
+        assert_eq!(apply.why, "driver changed");
+        // The rider turns the radio back on: left alone until the re-verify.
+        assert_eq!(
+            apply.plan_emitter(&off, true, 0xCAFE, true, 300.0, &mut limiter),
+            RadioEmitterAction::None
+        );
+        assert_eq!(
+            apply.plan_emitter(&off, true, 0xCAFE, true, 2_150.0, &mut limiter),
+            RadioEmitterAction::TurnOff
+        );
+        assert_eq!(apply.why, "re-verify");
+        // Leaving the car: the game resets the emitter, the exit grace restores.
+        let on = song_radio(0xD001, 0xBEEF, 0);
+        assert_eq!(
+            apply.plan_emitter(&on, true, 0xD001, true, 2_200.0, &mut limiter),
+            RadioEmitterAction::None
+        );
+        assert_eq!(
+            apply.plan_emitter(&on, false, 0, false, 2_250.0, &mut limiter),
+            RadioEmitterAction::TuneOn(0xD001)
+        );
+        assert_eq!(apply.why, "exit grace");
+    }
+
+    #[test]
+    fn sends_are_told_on_change_for_the_car_we_sit_in_and_on_or_off_for_others() {
+        let on = |st| (true, true, st);
+        // The car we sit in: its first send and every change, no heartbeat.
+        assert!(send_worth_logging(None, (true, false, 0)));
+        assert!(!send_worth_logging(Some((true, false, 0)), (true, false, 0)));
+        assert!(send_worth_logging(Some((true, false, 0)), on(0xA)));
+        assert!(send_worth_logging(Some(on(0xA)), on(0xB)));
+        // Getting out of it, OFF: told once.
+        assert!(send_worth_logging(Some(on(0xB)), (false, false, 0)));
+        // Another car we own: silent while OFF, told when it turns ON and back.
+        assert!(!send_worth_logging(None, (false, false, 0)));
+        assert!(send_worth_logging(Some((false, false, 0)), (false, true, 0xC)));
+        assert!(send_worth_logging(Some((false, true, 0xC)), (false, false, 0)));
+    }
+
+    #[test]
+    fn each_silent_gate_is_told_once_per_reason() {
+        let mut st = RadioState::default();
+        let mut logs = Vec::new();
+        st.gate(&mut logs, "not sending: a car we own has no radio", || "object 1".into());
+        st.gate(&mut logs, "not sending: a car we own has no radio", || "object 2".into());
+        st.gate(&mut logs, "not applying: the radio manager did not read", || "seat=rider".into());
+        assert_eq!(
+            logs,
+            vec![
+                "radio: not sending: a car we own has no radio (object 1)".to_owned(),
+                "radio: not applying: the radio manager did not read (seat=rider)".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_reason_a_received_radio_is_not_applied_is_named() {
+        let car = Guid { low: 7, high: 70 };
+        let src = RemoteRadioSource {
+            target: EntityRef::Object(5),
+            peer: 2,
+            guid: Some(car),
+            sender_is_driver: true,
+            owned_by_local: false,
+            pos: [0.0; 3],
+            desired: song_radio(0xD001, 0xBEEF, 0),
+            recv_age: Duration::from_secs(1),
+            one_way: Duration::ZERO,
+        };
+        let none = HashSet::new();
+        assert_eq!(why_not_applied(1, None, &none, &src), None);
+        let stale = RemoteRadioSource { recv_age: RADIO_STALE + Duration::from_secs(1), ..src };
+        assert_eq!(why_not_applied(1, None, &none, &stale), Some("it is stale"));
+        let rider = RemoteRadioSource { sender_is_driver: false, ..src };
+        assert_eq!(why_not_applied(1, None, &none, &rider), Some("its sender is not the driver"));
+        assert_eq!(why_not_applied(1, Some(car), &none, &src), Some("we drive the car"));
+        assert_eq!(why_not_applied(2, None, &none, &src), Some("we sent it"));
+        // The same filter as the targets: what is named is not applied.
+        assert!(select_remote_radio_targets(1, None, &none, &[stale, rider]).is_empty());
+        assert_eq!(select_remote_radio_targets(1, None, &none, &[src]).len(), 1);
+    }
+
+    #[test]
+    fn the_sync_line_says_on_or_off() {
+        assert!(sync_line(None).starts_with("radio: sync off"));
+        assert_eq!(
+            sync_line(Some(&[("send", true), ("receive", false)])),
+            "radio: sync on (send=1 receive=0)"
+        );
     }
 
     #[test]
