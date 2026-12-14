@@ -406,6 +406,17 @@ end
 
 register_command("session", session_command, {
 	help = "special small sessions: /session [list|create|join|leave|invite|kick|spot|tp|pvp|traffic|count]",
+	usage = "/session <list | create | join | leave | invite | kick | spot | tp | pvp | traffic | count>",
+	details = {
+		"list (or nothing): the sessions open now",
+		"create [coop|meet|cruise|pvp] [pin]: start one for up to 6 players; pin: 1-16 letters or digits, none = open",
+		"join <id or host> [pin]: a session with a pin needs it, or an invite",
+		"leave: back to free roam; tp: go to the session's meetup spot",
+		"invite <name or #id>, kick <name or #id>: let a player in without the pin, or remove one",
+		"spot: the meetup spot becomes where you stand; pvp on|off, traffic on|off: for the whole session",
+		"count [3-10]: a countdown for everyone in the session, 3 seconds if no number",
+	},
+	complete = { { "list", "create", "join", "leave", "invite", "kick", "spot", "tp", "pvp", "traffic", "count" } },
 })
 
 on("impact", function(from: number, hit: any)
