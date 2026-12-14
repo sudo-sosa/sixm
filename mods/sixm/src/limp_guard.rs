@@ -27,7 +27,7 @@ const STATE: usize = 0x4AC;
 /// `STATE`'s low four bits when a person is animated.
 const ANIMATED: u32 = 5;
 
-/// How often a call was held back, for the log.
+/// How often a call was held back or made gentle, for the log's summary.
 pub(super) static HELD: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +136,8 @@ fn category(hash: u64) -> u32 {
 }
 
 pub(super) fn flush(m: &larp_mod_api::Mod) {
+    let sum = LINES.try_lock().ok().and_then(|mut l| l.sum(HELD.load(Ordering::Relaxed), std::time::Instant::now()));
+    if let Some(line) = sum { m.log(&line); }
     if !ENABLED.load(Ordering::Relaxed) || SEEN.load(Ordering::Relaxed) == 0 { return; }
     {
         let Ok(mut last) = LAST.try_lock() else { return; };
@@ -160,6 +162,86 @@ fn diagnostic_masks_keep_observations_separate() {
     assert_eq!((bits & 7, (bits >> 3) & 7, bits >> 6), (6, 1, 1));
 }
 
+/// One immediate clear asked for on a person not our own: the state the
+/// guard read and what it did. In session 1 the guard let one through and
+/// it faulted, with no state on record; so a let-through is written too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Clear { n: u32, state: Option<u32>, what: Do }
+
+impl Clear {
+    fn line(&self) -> String {
+        let state = self.state.map_or_else(|| "unread".to_owned(), |s| format!("{s:#x}"));
+        let what = match self.what { Do::Call => "called", Do::Gently => "gentle clear instead", Do::NotNow => "held" };
+        format!("limp-guard: immediate clear #{} on another person, state {state}: {what}", self.n)
+    }
+}
+
+/// The lines for those clears: a burst is written whole, a crowd that keeps
+/// on is counted and summed up at a tick.
+struct Lines { milli: u32, at: Option<std::time::Instant>, n: u32, skipped: [u32; 2], summed: Option<std::time::Instant>, held: u32 }
+
+impl Lines {
+    const BURST: u32 = 30;
+    const PER_SECOND: u32 = 3;
+    const SUM_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+    const fn new() -> Self { Self { milli: 0, at: None, n: 0, skipped: [0; 2], summed: None, held: 0 } }
+
+    fn take(&mut self, now: std::time::Instant) -> bool {
+        let full = u64::from(Self::BURST) * 1000;
+        let milli = self.at.map_or(full, |at| {
+            (u64::from(self.milli) + now.saturating_duration_since(at).as_millis() as u64 * u64::from(Self::PER_SECOND)).min(full)
+        });
+        self.at = Some(now);
+        let written = milli >= 1000;
+        self.milli = (if written { milli - 1000 } else { milli }) as u32;
+        written
+    }
+
+    /// The clear to note for `hash` on `guid`, and whether its line is
+    /// written now. Only an immediate clear on a person not our own, and
+    /// whatever the guard decided, a let-through included.
+    fn record(&mut self, hash: u64, own: bool, state: Option<u32>, what: Do, now: std::time::Instant) -> Option<(Clear, bool)> {
+        if hash != n::CLEAR_PED_TASKS_IMMEDIATELY || own { return None; }
+        self.n = self.n.wrapping_add(1);
+        let clear = Clear { n: self.n, state, what };
+        let written = self.take(now);
+        if !written { self.skipped[usize::from(what != Do::Call)] += 1; }
+        Some((clear, written))
+    }
+
+    /// Every [`Self::SUM_EVERY`] at most, when something is to be said.
+    fn sum(&mut self, held: u32, now: std::time::Instant) -> Option<String> {
+        if self.summed.is_some_and(|t| now.saturating_duration_since(t) < Self::SUM_EVERY) { return None; }
+        if self.skipped == [0; 2] && held == self.held { return None; }
+        self.summed = Some(now);
+        let [called, gentle] = std::mem::take(&mut self.skipped);
+        self.held = held;
+        Some(format!("limp-guard: {} immediate clears on others not written since the last summary ({called} called, {gentle} made gentle); calls held back or made gentle this run: {held}", called + gentle))
+    }
+}
+
+static LINES: std::sync::Mutex<Lines> = std::sync::Mutex::new(Lines::new());
+
+thread_local! {
+    /// The last immediate clear on another person on this thread, and
+    /// whether its line was written.
+    static LAST_CLEAR: std::cell::Cell<Option<(Clear, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The line for a clear that was not written, when its call then came back
+/// unanswered for the first time: the fault, which needs its state on record.
+fn late_line(last: Option<(Clear, bool)>, first: bool) -> Option<String> {
+    let (clear, written) = last?;
+    (!written && first).then(|| format!("{} (not written before; the call then came back unanswered for the first time)", clear.line()))
+}
+
+/// Called by the task-order wrapper when the immediate clear just checked
+/// (or its gentle stand-in) came back unanswered.
+pub(super) fn unanswered() {
+    let first = crate::native_task_order::last_refusal().is_some_and(|r| r.first);
+    if let Some(line) = late_line(LAST_CLEAR.take(), first) { crate::native_task_order::say(&line); }
+}
+
 /// What to do with a native call on the entity in its first two slots.
 /// `player` asks the game who our own person is.
 pub(super) fn check(hash: u64, args: &[u64], player: impl FnOnce() -> Guid) -> Do {
@@ -167,7 +249,17 @@ pub(super) fn check(hash: u64, args: &[u64], player: impl FnOnce() -> Guid) -> D
     if !ends_ragdoll(hash) || args.len() < 2 { return Do::Call; }
     let guid = [args[0], args[1]];
     let sample = crate::pool::with_native_lock(|_| state(guid)).flatten();
-    let what = decide(hash, || sample, || own_player(guid, player()));
+    let mut player = Some(player);
+    let mut ask = move || own_player(guid, player.take().map_or(Guid::NONE, |p| p()));
+    // Asked for every immediate clear, to know whose it is for the log.
+    let own = (hash == n::CLEAR_PED_TASKS_IMMEDIATELY).then(&mut ask);
+    let what = decide(hash, || sample, || own.unwrap_or_else(&mut ask));
+    if let Some(own) = own {
+        let noted = LINES.lock().unwrap_or_else(|e| e.into_inner()).record(hash, own, sample, what, std::time::Instant::now());
+        // Written at once, before the call: the native lock is not held here.
+        if let Some((clear, true)) = noted { crate::native_task_order::say(&clear.line()); }
+        LAST_CLEAR.set(noted);
+    }
     if ENABLED.load(Ordering::Relaxed) {
         if sample.is_some_and(|s| s & 15 == 2) {
             SEEN.fetch_or(category(hash), Ordering::Relaxed);
@@ -230,6 +322,52 @@ mod tests {
         let sent = observed(pending, seat, ped, Do::Call);
         assert_eq!(sent, Watch::Idle); // even if the host then returns false
         assert_eq!(observed(sent, seat, ped, Do::NotNow), Watch::Idle);
+    }
+
+    #[test]
+    fn every_immediate_clear_on_another_person_is_on_record_even_when_let_through() {
+        let now = std::time::Instant::now();
+        let mut lines = Lines::new();
+        let (clear, written) = lines.record(n::CLEAR_PED_TASKS_IMMEDIATELY, false, Some(ANIMATED), Do::Call, now).expect("a let-through is noted");
+        assert!(written);
+        assert_eq!(clear.line(), "limp-guard: immediate clear #1 on another person, state 0x5: called");
+        let (gentle, _) = lines.record(n::CLEAR_PED_TASKS_IMMEDIATELY, false, Some(2), Do::Gently, now).unwrap();
+        assert!(gentle.line().ends_with("state 0x2: gentle clear instead"), "{}", gentle.line());
+        assert!(lines.record(n::CLEAR_PED_TASKS_IMMEDIATELY, false, None, Do::Call, now).unwrap().0.line().contains("state unread"));
+        assert_eq!(lines.record(n::CLEAR_PED_TASKS_IMMEDIATELY, true, Some(6), Do::Call, now), None, "our own player");
+        assert_eq!(lines.record(n::SET_ENTITY_COORDS, false, Some(6), Do::NotNow, now), None, "not a clear");
+    }
+
+    #[test]
+    fn a_crowd_is_counted_not_written_but_the_line_before_a_fault_is_kept() {
+        let t0 = std::time::Instant::now();
+        let mut lines = Lines::new();
+        let mut written = 0;
+        let mut last = None;
+        for i in 0..100 {
+            let what = if i % 2 == 0 { Do::Call } else { Do::Gently };
+            let noted = lines.record(n::CLEAR_PED_TASKS_IMMEDIATELY, false, Some(ANIMATED), what, t0).unwrap();
+            written += usize::from(noted.1);
+            last = Some(noted);
+        }
+        assert_eq!(written, Lines::BURST as usize, "a burst is written whole, then held to the rate");
+        assert_eq!(lines.skipped, [35, 35]);
+        // A second later the rate allows a few more.
+        let t1 = t0 + std::time::Duration::from_secs(1);
+        let more = (0..10).filter(|_| lines.record(n::CLEAR_PED_TASKS_IMMEDIATELY, false, None, Do::Call, t1).unwrap().1).count();
+        assert_eq!(more, Lines::PER_SECOND as usize);
+        // The one not written is written after all when its call faults.
+        let late = late_line(last, true).expect("kept for the fault");
+        assert!(late.starts_with("limp-guard: immediate clear #100 "), "{late}");
+        assert_eq!(late_line(last, false), None, "refused for the run already: not the fault");
+        let (clear, _) = last.unwrap();
+        assert_eq!(late_line(Some((clear, true)), true), None, "written already");
+        // Summed up at a tick, at most every SUM_EVERY, with HELD.
+        let sum = lines.sum(4, t1).expect("something to say");
+        assert!(sum.starts_with("limp-guard: 77 immediate clears on others not written") && sum.ends_with("this run: 4"), "{sum}");
+        assert_eq!(lines.sum(5, t1 + std::time::Duration::from_secs(1)), None, "not again so soon");
+        assert_eq!(lines.sum(4, t1 + Lines::SUM_EVERY), None, "nothing new");
+        assert!(lines.sum(5, t1 + Lines::SUM_EVERY).is_some(), "HELD moved");
     }
 
     #[test]

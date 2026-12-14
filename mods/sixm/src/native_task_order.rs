@@ -10,6 +10,17 @@ use larp_mod_api::{Api, VERSION, natives};
 use windows_sys::Win32::System::{LibraryLoader::GetModuleHandleA, Threading::GetCurrentThreadId};
 
 type Invoke = extern "C" fn(u64, *const u64, u32, *mut u64) -> bool;
+type Log = extern "C" fn(*const std::ffi::c_char, *const std::ffi::c_char);
+static LOG: OnceLock<Log> = OnceLock::new();
+
+/// A line to the host's log as `[sixm] text`, written at once: for a line
+/// that must be there even if the game dies before the next tick. Not while
+/// holding the native lock.
+pub(super) fn say(text: &str) {
+    let Some(log) = LOG.get() else { return };
+    let Ok(text) = std::ffi::CString::new(text.replace('\0', "")) else { return };
+    log(c"sixm".as_ptr(), text.as_ptr());
+}
 /// A call the host came back from without an answer: it refused it or it
 /// faulted. The host refuses a native for the rest of the run once it
 /// faulted, and says so only at the fault.
@@ -113,6 +124,7 @@ pub(super) fn wrap(api: &'static Api) -> &'static Api {
     let Some(game) = resolve() else { return api };
     if ORIGINAL.set(api.invoke).is_err() { return api; }
     let _ = GAME.set(game);
+    let _ = LOG.set(api.log);
     // Api contains only sizes and C function pointers, with no owned fields.
     let mut own = unsafe { std::ptr::read(api) };
     own.size = size_of::<Api>() as u32;
@@ -158,7 +170,9 @@ extern "C" fn invoke(hash: u64, args: *const u64, count: u32, out: *mut u64) -> 
         crate::limp_guard::Do::Gently => {
             // CLEAR_PED_TASKS(ped, false, 0)
             let gentle = [given[0], given[1], 0, 0];
-            return invoke(natives::CLEAR_PED_TASKS, gentle.as_ptr(), 4, out);
+            let ok = invoke(natives::CLEAR_PED_TASKS, gentle.as_ptr(), 4, out);
+            if !ok { crate::limp_guard::unanswered(); }
+            return ok;
         }
     }
     let ok = if !task(hash) { original(hash, args, count, out) } else {
@@ -169,6 +183,7 @@ extern "C" fn invoke(hash: u64, args: *const u64, count: u32, out: *mut u64) -> 
         )
     };
     answered(hash, ok);
+    if !ok && hash == natives::CLEAR_PED_TASKS_IMMEDIATELY { crate::limp_guard::unanswered(); }
     ok
 }
 
