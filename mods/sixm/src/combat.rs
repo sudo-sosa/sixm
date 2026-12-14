@@ -48,15 +48,18 @@ static FALLS: AtomicBool = AtomicBool::new(true);
 pub(crate) fn falls() -> bool { FALLS.load(Ordering::Relaxed) }
 static REACT: AtomicBool = AtomicBool::new(true);
 pub fn reactions() -> bool { REACT.load(Ordering::Relaxed) }
+static HITS: AtomicBool = AtomicBool::new(true);
+pub(crate) fn hits() -> bool { HITS.load(Ordering::Relaxed) }
 static PAIR: AtomicBool = AtomicBool::new(false);
 
 
 pub fn option(name: Option<&str>, value: Option<&str>) -> Result<String, String> {
-    let usage = "fight react|pair|falls on|off";
+    let usage = "fight react|pair|falls|hits on|off";
     let flag = match name {
         Some("pair") => &PAIR,
         Some("falls") => &FALLS,
         Some("react") => &REACT,
+        Some("hits") => &HITS,
         _ => return Err(usage.into()),
     };
     let on = match value {
@@ -370,6 +373,10 @@ pub fn event(m: &Mod, client: &Client, view: &View, e: &Event) {
             let dispatched = world::apply_damage(m, player, damage, impact.bone, source, impact.weapon);
             if impact.ragdoll {
                 fall::after(m, baseline);
+            } else {
+                // No knockdown asked: a bullet, a car or a lighter blow
+                // may get a short reaction (fight_fall.rs `react`).
+                fall::react(m, player, from, impact);
             }
             let mut c = combat();
             // Void native: successful dispatch, not proof of health loss.

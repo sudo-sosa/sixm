@@ -80,6 +80,11 @@ struct Gate {
     last: Option<Instant>,
     senders: BTreeMap<u32,Instant>,
     swings: BTreeMap<u32,(Guid,Instant)>,
+    // Hit reactions (see `react`): their own limits, and the last car
+    // impact from each sender.
+    react_last: Option<Instant>,
+    reacted: BTreeMap<u32,Instant>,
+    contacts: BTreeMap<u32,Instant>,
 }
 
 impl Gate {
@@ -261,6 +266,169 @@ pub(crate) fn finish(m:&Mod, view:&View) {
         decide(m,c,true)
     })();
     report_result(m,result);
+}
+
+// Hits that ask for no knockdown (bullets, car hits, lighter blows) get a
+// short reaction on our own ped; the attacker sees it through our pose.
+// No flinch clip is known in this title, so the reaction is a brief NM
+// relax, kept for the heavier hits, and it never holds back a knockdown.
+const REACT_MIN_MS: i32 = 600;
+const REACT_MAX_MS: i32 = 1200;
+/// Bullet hits below this get nothing (no flinch clip to play).
+pub(crate) const BULLET_FLOOR: i32 = 34;
+pub(crate) const MELEE_FLOOR: i32 = 10;
+/// A car hit arrives as 1-damage impacts about every 100 ms. A pause this
+/// long ends one contact.
+const CONTACT_GAP: Duration = Duration::from_secs(1);
+
+fn reacts_to(kind: ImpactKind, damage: i32, ragdoll: bool) -> Result<(), Reason> {
+    if ragdoll { return Err("fall"); }
+    match kind {
+        ImpactKind::Bullet if damage >= BULLET_FLOOR => Ok(()),
+        ImpactKind::Melee if damage >= MELEE_FLOOR => Ok(()),
+        ImpactKind::Vehicle if damage > 0 => Ok(()),
+        ImpactKind::Bullet | ImpactKind::Melee | ImpactKind::Vehicle => Err("light"),
+        _ => Err("kind"),
+    }
+}
+
+impl Gate {
+    // Every car impact extends its contact. Only a contact's first may react.
+    fn new_contact(&mut self, from: u32, now: Instant) -> bool {
+        let ended = |t: Instant| now.saturating_duration_since(t) > CONTACT_GAP;
+        let fresh = self.contacts.get(&from).is_none_or(|&t| ended(t));
+        self.contacts.retain(|_,t| !ended(*t));
+        self.contacts.insert(from, now);
+        fresh
+    }
+
+    // The fall's grace and limits hold reactions back too, but reactions
+    // keep their own, so a reaction never refuses a later knockdown.
+    fn react_limit(&self, from: u32, now: Instant) -> Result<(), Reason> {
+        self.limit(from, now)?;
+        let age = |t| now.saturating_duration_since(t);
+        if self.react_last.is_some_and(|t| age(t) < Duration::from_secs(1)) { return Err("react-global-limit"); }
+        if self.reacted.get(&from).is_some_and(|&t| age(t) < Duration::from_secs(3)) { return Err("react-sender-limit"); }
+        Ok(())
+    }
+
+    fn react_reserve(&mut self, from: u32, now: Instant) -> bool {
+        if self.react_limit(from, now).is_err() { return false; }
+        self.react_last = Some(now);
+        self.reacted.retain(|_,t| now.saturating_duration_since(*t) < Duration::from_secs(3));
+        self.reacted.insert(from, now);
+        true
+    }
+
+    // What a received hit asks for, before our ped is looked at.
+    fn react_wanted(&mut self, from: u32, kind: ImpactKind, damage: i32, ragdoll: bool, now: Instant) -> Result<(), Reason> {
+        reacts_to(kind, damage, ragdoll)?;
+        if kind == ImpactKind::Vehicle && !self.new_contact(from, now) { return Err("same-contact"); }
+        // A knockdown waiting for its later-frame decision has the ped.
+        if self.pending.is_some() { return Err("fall-pending"); }
+        self.react_limit(from, now)
+    }
+}
+
+/// After the damage of a hit with no knockdown: a short reaction on `ped`,
+/// gated like a fall (on foot, not down or busy, alive, grace, limits).
+pub(super) fn react(m: &Mod, ped: Guid, from: u32, hit: &Impact) {
+    if !hits() { return; }
+    // Quiet until the limits allow one: these come many times a second.
+    if gate().react_wanted(from, hit.kind, hit.damage, hit.ragdoll, Instant::now()).is_err() { return; }
+    let result = (|| {
+        {
+            // Reserved first, so a refusal below also waits out the limits.
+            let mut g = gate();
+            if g.body != Some(ped) { return Err("binding"); }
+            if !g.react_reserve(from, Instant::now()) { return Err("limit-changed"); }
+        }
+        local(m, ped)?;
+        if world::is_ragdoll(m,ped) || !world::can_take_task(m,ped) { return Err("busy"); }
+        let hp = game::health(m,ped).ok_or("health")?;
+        if life_sample(m,ped,Some(hp)) != Some(false) { return Err("life"); }
+        if !world::trigger_nm_ragdoll(m,ped,REACT_MIN_MS,REACT_MAX_MS) { return Err("title"); }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => m.log(&format!("ev=hit-react taken kind={:?} damage={}", hit.kind, hit.damage)),
+        Err(reason) => m.log(&format!("ev=hit-react refused reason={reason} kind={:?}", hit.kind)),
+    }
+}
+
+#[test]
+fn only_heavier_hits_that_ask_no_knockdown_get_a_reaction() {
+    use ImpactKind::*;
+    assert_eq!(reacts_to(Bullet, BULLET_FLOOR - 1, false), Err("light"));
+    assert_eq!(reacts_to(Bullet, BULLET_FLOOR, false), Ok(()));
+    assert_eq!(reacts_to(Melee, MELEE_FLOOR - 1, false), Err("light"));
+    assert_eq!(reacts_to(Melee, MELEE_FLOOR, false), Ok(()));
+    assert_eq!(reacts_to(Melee, 50, true), Err("fall"));
+    assert_eq!(reacts_to(Vehicle, 1, false), Ok(()));
+    assert_eq!(reacts_to(Vehicle, 0, false), Err("light"));
+    for kind in [Push, Explosion, Other] { assert_eq!(reacts_to(kind, 100, false), Err("kind")); }
+}
+
+#[test]
+fn a_car_hit_reacts_once_per_contact_not_once_per_impact() {
+    let t = Instant::now();
+    let ms = Duration::from_millis;
+    let mut g = Gate { since: Some(t), ..Default::default() };
+    let take = |g: &mut Gate, at: u64| {
+        let now = t + ms(at);
+        g.react_wanted(1, ImpactKind::Vehicle, 1, false, now).is_ok() && g.react_reserve(1, now)
+    };
+    // One contact: 1-damage impacts every 100 ms for 5 s, past every limit.
+    let taken: Vec<u64> = (0..50).map(|i| 2000 + i * 100).filter(|&at| take(&mut g, at)).collect();
+    assert_eq!(taken, vec![2000]);
+    // Still inside the gap: the same contact.
+    assert!(!take(&mut g, 6900 + 1000));
+    // A pause longer than the gap: a new contact.
+    assert!(take(&mut g, 7900 + 1001));
+}
+
+#[test]
+fn reactions_keep_the_spawn_grace_and_their_limits() {
+    let t = Instant::now();
+    let s = Duration::from_secs;
+    let ms = Duration::from_millis;
+    let heavy = |g: &mut Gate, from, at| g.react_wanted(from, ImpactKind::Bullet, BULLET_FLOOR, false, at);
+    let mut g = Gate { since: Some(t), ..Default::default() };
+    assert_eq!(heavy(&mut g, 1, t + ms(1999)), Err("grace"));
+    assert!(heavy(&mut g, 1, t + s(2)).is_ok());
+    assert!(g.react_reserve(1, t + s(2)));
+    // Anyone: 1 s. The same sender: 3 s.
+    assert_eq!(heavy(&mut g, 2, t + ms(2999)), Err("react-global-limit"));
+    assert!(heavy(&mut g, 2, t + s(3)).is_ok());
+    assert_eq!(heavy(&mut g, 1, t + ms(4999)), Err("react-sender-limit"));
+    assert!(heavy(&mut g, 1, t + s(5)).is_ok());
+    // A knockdown holds that sender's reactions back as long as its own.
+    assert!(g.reserve(3, t + s(10)));
+    assert_eq!(heavy(&mut g, 3, t + s(12)), Err("sender-limit"));
+}
+
+#[test]
+fn no_reaction_while_a_knockdown_awaits_its_decision() {
+    let t = Instant::now();
+    let s = Duration::from_secs;
+    let ped = Guid { low: 3, high: 1 };
+    let c = Check { ped, actor: Guid {low:4,high:1}, from:1, cue:t,
+        received:t, contact:Vector3::new(0.,0.,0.), delta:[0.;3], hp:30 };
+    let mut g = Gate { since: Some(t), pending: Some(c), ..Default::default() };
+    // A bullet from someone else while player 1's knockdown is pending.
+    assert_eq!(g.react_wanted(2, ImpactKind::Bullet, BULLET_FLOOR, false, t + s(5)), Err("fall-pending"));
+    g.pending = None;
+    assert!(g.react_wanted(2, ImpactKind::Bullet, BULLET_FLOOR, false, t + s(5)).is_ok());
+}
+
+#[test]
+fn a_reaction_never_holds_back_a_knockdown() {
+    let t = Instant::now();
+    let s = Duration::from_secs;
+    let mut g = Gate { since: Some(t), ..Default::default() };
+    assert!(g.react_reserve(1, t + s(2)));
+    assert!(g.ready(1, t + s(2)));
+    assert!(g.reserve(1, t + s(2)));
 }
 
 #[test]
