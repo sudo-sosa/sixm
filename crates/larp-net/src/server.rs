@@ -405,6 +405,7 @@ struct ObjectWindow {
     share_nonfinite: [u64; 2],
     share_follower_overlap: [u64; 2],
     share_quiet_zone: [u64; 2],
+    share_too_far: [u64; 2],
     transferred: [u64; 2],
     removed: [u64; 2],
     // Accepted object-state packets, not counts of unique entities.
@@ -2012,6 +2013,36 @@ fn follows_ambient_at(h: &Hub, id: u32, at: [f32; 3]) -> bool {
         && follower.pos.zip(leader.pos).is_some_and(|(pf, pl)| follower_ambient_overlap(pf, pl, at))
 }
 
+/// What the next pass of [`keep`] would take from its sharer and remove: a
+/// person or parked car farther than [`PED_FAR`] from the sharer, with no
+/// other player within [`PED_HANDOVER`] of it to go on with (a parked car is
+/// never handed on). Such a share is not made in the first place. Made, it
+/// lasted 2 s at most and the sharer's game shared it again at once: a new
+/// object every 2 s for one far driver, and on every other game a copy made
+/// and taken away each time (2026-12-13).
+fn shared_out_of_reach(ped: bool, sharer: Option<[f32; 3]>, nearest_other: Option<[f32; 3]>, at: [f32; 3]) -> bool {
+    sharer.is_some_and(|p| dist(p, at) > PED_FAR)
+        && !(ped && nearest_other.is_some_and(|p| dist(p, at) <= PED_HANDOVER))
+}
+
+#[test]
+fn a_share_the_next_pass_would_remove_is_not_made() {
+    let (sharer, beside, at) = (Some([0.0; 3]), Some([1.0, 0.0, 0.0]), [PED_FAR + 20.0, 0.0, 0.0]);
+    // Both players in one car and the person 300 m off: nobody to go on with.
+    assert!(shared_out_of_reach(true, sharer, beside, at));
+    assert!(shared_out_of_reach(false, sharer, beside, at));
+    assert!(shared_out_of_reach(true, sharer, None, at));
+    // Within the sharer's reach.
+    assert!(!shared_out_of_reach(true, sharer, beside, [PED_FAR, 0.0, 0.0]));
+    assert!(!shared_out_of_reach(false, sharer, beside, [PED_FAR, 0.0, 0.0]));
+    // Another player is by it: the pass hands a person on, never a car.
+    let by_it = Some([at[0] - PED_HANDOVER, 0.0, 0.0]);
+    assert!(!shared_out_of_reach(true, sharer, by_it, at));
+    assert!(shared_out_of_reach(false, sharer, by_it, at));
+    // The sharer's place is not known yet: the pass takes nothing either.
+    assert!(!shared_out_of_reach(true, None, beside, at));
+}
+
 /// Player `id` asks for something with a shared object: an answer to log,
 /// and what to tell everyone.
 fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<ServerMsg>) {
@@ -2043,6 +2074,14 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
             if (kind == ObjectKind::Ped || parked) && follows_ambient_at(&h, id, pos) {
                 bump(&mut h.object_window.share_follower_overlap, kind);
                 return (String::new(), None);
+            }
+            if kind == ObjectKind::Ped || parked {
+                let sharer = h.peers.get(&id).and_then(|p| p.pos);
+                let other = h.nearest(pos, id, h.zone_of(id)).and_then(|n| h.peers.get(&n)).and_then(|p| p.pos);
+                if shared_out_of_reach(kind == ObjectKind::Ped, sharer, other, pos) {
+                    bump(&mut h.object_window.share_too_far, kind);
+                    return (String::new(), None);
+                }
             }
             let oid = h.next_object;
             h.next_object += 1;
