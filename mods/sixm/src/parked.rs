@@ -15,8 +15,11 @@ use crate::{objects, puppets, world};
 
 /// The most parked cars we share at once.
 const MOST: usize = 80;
-/// Shared within this (m) of our player.
-const SHARE: f32 = larp_net::server::RELEVANT;
+/// Looked at within this (m) of our player.
+const LOOK: f32 = larp_net::server::RELEVANT;
+/// Shared within this (m) of our player: short of where the server takes a
+/// parked car from its owner again (see `npcs::MOVING_SHARE_RADIUS`).
+pub(crate) const SHARE: f32 = larp_net::server::PED_FAR - crate::npcs::SHARE_MARGIN;
 const NEW_PER_SCAN: usize = 4;
 /// The most of our own cleared in one look.
 const CLEAR_MOST: usize = 10;
@@ -139,7 +142,7 @@ pub fn scan(m: &Mod, client: &Client, view: &View, together: bool, ours_at: &dyn
     let mut all: Vec<(f32, Guid, Vector3)> = crate::pool::vehicles().unwrap_or_default().into_iter().filter_map(|g| game::coords(m, g).map(|c| (c.distance(here), g, c))).collect();
     all.sort_by(|a, b| a.0.total_cmp(&b.0));
     for (far, g, c) in all {
-        if far > SHARE { break; }
+        if far > LOOK { break; }
         // Moored boats stay each game's own: neither shared nor retired as
         // a duplicate. A boat spot makes a new boat as soon as its boat is
         // deleted, so a follower's retired duplicate came straight back, was
@@ -166,7 +169,7 @@ pub fn scan(m: &Mod, client: &Client, view: &View, together: bool, ours_at: &dyn
             }
             continue;
         }
-        if !seen(c) {
+        if far > SHARE || !seen(c) {
             continue;
         }
         if have >= MOST || added >= NEW_PER_SCAN {
