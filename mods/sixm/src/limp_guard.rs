@@ -124,12 +124,20 @@ fn state(guid: [u64; 2]) -> Option<u32> {
     let (entity, component) = lookups()?;
     // SAFETY: what IS_PED_RAGDOLL does, under the same lock: guid to entity
     // (checked to be a person), its index to the component, then its state.
-    unsafe {
-        let item = entity(guid.as_ptr());
-        if item == 0 { return None; }
-        let at = component(*((item + INDEX) as *const u32));
-        (at != 0).then(|| *((at + STATE) as *const u32))
-    }
+    let item = unsafe { entity(guid.as_ptr()) };
+    // SAFETY: the component lookup of the build-checked title, given an index.
+    read_state(item, |index| unsafe { component(index) })
+}
+
+/// The state behind `item`, read with copies that fail instead of faulting:
+/// these reads run outside the host's fault catcher, where a bad pointer
+/// would end the game with no line. `None` where a read fails.
+fn read_state(item: usize, component: impl FnOnce(u32) -> usize) -> Option<u32> {
+    let read = |at: usize| { let mut b = [0u8; 4]; crate::pool::copy(at, &mut b).then(|| u32::from_le_bytes(b)) };
+    if item == 0 { return None; }
+    let at = component(read(item.checked_add(INDEX)?)?);
+    if at == 0 { return None; }
+    read(at.checked_add(STATE)?)
 }
 
 // At startup there may not be a player yet. Only a positive match
@@ -394,6 +402,30 @@ mod tests {
         assert_eq!(lines.sum(5, t1 + std::time::Duration::from_secs(1)), None, "not again so soon");
         assert_eq!(lines.sum(4, t1 + Lines::SUM_EVERY), None, "nothing new");
         assert!(lines.sum(5, t1 + Lines::SUM_EVERY).is_some(), "HELD moved");
+    }
+
+    #[test]
+    fn the_guards_own_reads_fail_instead_of_faulting() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        // SAFETY: our own pages: the first committed, the second only reserved.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 2 * 4096, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert!(base != 0 && !unsafe { VirtualAlloc(base as *const _, 4096, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        let (item, component) = (base, base + 0x800);
+        // SAFETY: inside the committed page.
+        unsafe {
+            *((item + INDEX) as *mut u32) = 7;
+            *((component + STATE) as *mut u32) = 0x16;
+        }
+        assert_eq!(read_state(item, |i| if i == 7 { component } else { 0 }), Some(0x16));
+        assert_eq!(read_state(item, |_| 0), None, "no component");
+        assert_eq!(read_state(0, |_| unreachable!()), None);
+        // A pointer into a page that is not there: a raw read would end the
+        // test process here.
+        let gone = base + 4096;
+        assert_eq!(read_state(gone, |_| unreachable!()), None);
+        assert_eq!(read_state(item, |_| gone), None);
+        // SAFETY: the region allocated above.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]
