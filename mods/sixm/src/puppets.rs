@@ -5634,6 +5634,11 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
         return;
     }
     let protect = local_rider || occupied.is_none();
+    // A passenger in a player's copy: this game's traffic, which the
+    // driver's game lacks, must not knock them off (2026-12-13).
+    if local_rider && source == "player_copy" && let Some(me) = game::player_ped(m) {
+        crate::rider_guard::riding(m, me, veh);
+    }
     crate::damage::follow(m, veh, s);
     if crate::damage::wrecked(s) {
         crate::drive::release(m, veh, crate::drive::may_leave_parked(local_driver));

@@ -81,6 +81,7 @@ mod radio;
 mod keys;
 mod microphones;
 mod ride;
+mod rider_guard;
 #[cfg(windows)]
 mod voice;
 #[cfg(not(windows))]
@@ -352,6 +353,7 @@ fn main(m: Mod) {
         protect_story(&ticker);
         if modeswitch::tick(&ticker) {
             protection::tick(&ticker);
+            rider_guard::tick(&ticker);
             #[cfg(windows)]
             pad_keys::release();
             #[cfg(windows)]
@@ -372,6 +374,7 @@ fn main(m: Mod) {
         timed(&ticker, "skin", || skin::tick(&ticker));
         protection::tick(&ticker);
         timed(&ticker, "ride", || ride::tick(&ticker));
+        rider_guard::tick(&ticker);
         timed(&ticker, "browse", || browse::tick(&ticker));
         // Nothing to join, and no reload of ours, half way through a switch.
         let switching = modeswitch::busy();
