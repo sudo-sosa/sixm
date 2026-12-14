@@ -206,8 +206,19 @@ impl Npcs {
         self.mine.values().any(|m| m.guid == g) || self.pending.values().any(|(p, ..)| *p == g)
     }
 
-    fn refresh_owned(&mut self, ours: &[(u32, u32)]) {
-        self.mine.retain(|id, _| ours.iter().any(|(o, _)| o == id));
+    /// Forgets what is ours no more, and gives back what the server ended
+    /// without our asking (removed for being too far from us, or handed to
+    /// another player): object id, ped, and since when it was ours.
+    fn refresh_owned(&mut self, ours: &[(u32, u32)]) -> Vec<(u32, Guid, Instant)> {
+        let mut ended = Vec::new();
+        self.mine.retain(|id, x| {
+            let still_ours = ours.iter().any(|(o, _)| o == id);
+            if !still_ours && x.remove_requested.is_none() {
+                ended.push((*id, x.guid, x.since));
+            }
+            still_ours
+        });
+        ended
     }
 }
 
@@ -660,8 +671,15 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             }
         }
     }
-    // Ours no more (the server took it away): forget it.
-    with(|s| s.refresh_owned(&ours));
+    // Ours no more (the server took it away): forget it. Where we had not
+    // asked, say so: the server's pass writes no line for a person it
+    // removes or hands on, so such an object ended without a word anywhere.
+    for (id, g, since) in with(|s| s.refresh_owned(&ours)) {
+        let how = view.objects.get(&id).map_or_else(|| "removed".to_string(), |o| format!("handed to #{}", o.owner));
+        let far = game::coords(m, g).map_or_else(|| "?".to_string(), |c| format!("{:.0}", c.distance(here)));
+        tell(m, client, format!("npcs: object {id} ended by the server ({how}) ped {g} after {:.1}s, {far} m from us",
+            now.saturating_duration_since(since).as_secs_f32()));
+    }
     with(|s| s.pending.retain(|_, (_, at, ..)| at.elapsed() < PENDING_WAIT));
 
     let start = with(|s| *s.start.get_or_insert(now));
@@ -975,6 +993,23 @@ mod tests {
         assert!(npcs.mine.get_mut(&7).unwrap().ask_remove(now + REMOVE_RETRY));
         npcs.refresh_owned(&[]);
         assert!(!npcs.is_shared(guid), "release the claim on removal or transfer");
+    }
+
+    #[test]
+    fn what_the_server_ends_unasked_is_told_apart_from_what_we_took_back() {
+        let now = Instant::now();
+        let mine = |guid| Mine { since: now, driving: true, guid, last_sent: None, dead_since: None, remove_requested: None, looks_sender: Default::default() };
+        let (kept, asked, taken) = (Guid { low: 1, high: 1 }, Guid { low: 2, high: 1 }, Guid { low: 3, high: 1 });
+        let mut npcs = Npcs::default();
+        npcs.mine.insert(7, mine(kept));
+        npcs.mine.insert(8, mine(asked));
+        npcs.mine.insert(9, mine(taken));
+        assert!(npcs.mine.get_mut(&8).unwrap().ask_remove(now));
+        // The server's list has 7 only: 8 went as we asked, 9 without our asking.
+        let ended: Vec<(u32, Guid)> = npcs.refresh_owned(&[(7, 1)]).into_iter().map(|(id, g, _)| (id, g)).collect();
+        assert_eq!(ended, [(9, taken)]);
+        assert!(npcs.is_shared(kept) && !npcs.is_shared(asked) && !npcs.is_shared(taken));
+        assert!(npcs.refresh_owned(&[(7, 1)]).is_empty(), "said once");
     }
 
     #[test]
