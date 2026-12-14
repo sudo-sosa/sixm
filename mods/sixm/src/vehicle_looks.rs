@@ -375,6 +375,24 @@ fn snapshot_to_looks(model: u64, snap: &crate::paint_factory::ModCompSnapshot) -
     .canonicalized()
 }
 
+/// What an apply pass compares with the wanted looks: every item the copy
+/// holds. Unlike [`snapshot_to_looks`] it is not cut to the wire's 64 items
+/// and is never sent. A copy can hold more than 64, and an item that lands
+/// past the 64th never read back as fitted: it was sent again on every pass
+/// and the looks ended as "partial".
+fn fitted_reading(model: u64, snap: &crate::paint_factory::ModCompSnapshot) -> VehicleLooks {
+    VehicleLooks {
+        version: 0,
+        model,
+        kit: snap.kit,
+        preset: snap.preset,
+        parts: snap.parts.clone(),
+        parts_complete: snap.parts_complete,
+        extras_mask: None,
+        dirt_level: None,
+    }
+}
+
 /// `Some(true)` when every seat reads empty, `Some(false)` when one is taken.
 fn seats_empty(m: &Mod, car: Guid) -> Option<bool> {
     let count = m
@@ -460,7 +478,7 @@ impl CopyMods for LiveCopy<'_> {
     fn read(&mut self) -> Option<VehicleLooks> {
         crate::paint_factory::inspect_mod_comp(self.car)
             .filter(|s| s.road_or_bike && s.comp != 0)
-            .map(|s| snapshot_to_looks(self.model, &s))
+            .map(|s| fitted_reading(self.model, &s))
     }
 
     fn reassert_siren(&mut self) -> bool {
@@ -537,7 +555,7 @@ pub(crate) fn apply_detailed(
             has_mod_comp,
         };
     };
-    let have = snapshot_to_looks(model, &snap);
+    let have = fitted_reading(model, &snap);
     let paint_ok = |item| crate::vehicle_paint::catalog_rgb(m, item).is_some();
     fit_copy(
         &mut LiveCopy { m, car, model },
@@ -2616,6 +2634,121 @@ mod tests {
         h.sync_baseline(npc, van, Some(&stored));
         assert!(!h.held() && !h.reconciling());
         assert!(h.observe(npc, van, &van_looks, t0).is_some());
+    }
+
+    /// A copy read the way the live one is: raw mod component items, through
+    /// [`crate::paint_factory::fitted_parts`] and [`fitted_reading`].
+    struct BigKitCopy {
+        model: u64,
+        kit: u32,
+        raw: Vec<(u32, u32)>,
+        queued: Vec<u32>,
+    }
+
+    /// Body slots in a kit with more than 64 of them; one item per slot.
+    fn body_slot(item: u32) -> Option<u32> {
+        matches!(item >> 24, 0x20 | 0x30).then_some(0x0100_0000 | (item & 0xFF))
+    }
+
+    impl BigKitCopy {
+        fn land(&mut self) {
+            for item in std::mem::take(&mut self.queued) {
+                let slot = body_slot(item).expect("a body item");
+                self.raw.retain(|&(s, _)| s != slot);
+                self.raw.push((slot, item));
+            }
+        }
+    }
+
+    impl CopyMods for BigKitCopy {
+        fn siren_on(&mut self) -> bool {
+            false
+        }
+        fn add(&mut self, item: u32) -> bool {
+            self.queued.push(item);
+            true
+        }
+        fn set_dirt(&mut self, _level: f32) -> bool {
+            true
+        }
+        fn read(&mut self) -> Option<VehicleLooks> {
+            let (parts, parts_complete) = crate::paint_factory::fitted_parts(&self.raw);
+            let snap = crate::paint_factory::ModCompSnapshot {
+                road_or_bike: true,
+                has_draw_handler: true,
+                comp: 1,
+                kit: self.kit,
+                preset: 0,
+                parts,
+                parts_complete,
+            };
+            Some(fitted_reading(self.model, &snap))
+        }
+        fn reassert_siren(&mut self) -> bool {
+            false
+        }
+    }
+
+    /// Both players' logs: 363 of 365 "partial" looks were sent with
+    /// `parts=64` (the owner's car held more than the wire carries), each with
+    /// `confirmed=0` and `dispatched == remaining_missing`.
+    #[test]
+    fn an_item_past_the_64th_on_a_big_kit_copy_is_confirmed_not_sent_again() {
+        let t0 = Instant::now();
+        let (model, kit) = (0xB16, 0x7c8b_5f44);
+        // The owner's car: slots 6..76 fitted with its own items. The send
+        // keeps the first 64 (slots 6..=69) and says it left items out.
+        let owner: Vec<(u32, u32)> = (6..76).map(|i| (0x0100_0000 | i, 0x3000_0000 | i)).collect();
+        let want = VehicleLooks {
+            version: 1,
+            model,
+            kit,
+            preset: 0,
+            parts: owner,
+            parts_complete: true,
+            extras_mask: None,
+            dirt_level: None,
+        }
+        .canonicalized();
+        assert_eq!((want.parts.len(), want.parts_complete), (MAX_VEHICLE_LOOKS_PARTS, false));
+
+        // The copy holds stock items in slots 0..76: six slots the owner's
+        // send does not cover sort before every wanted one.
+        let mut copy = BigKitCopy {
+            model,
+            kit,
+            raw: (0..76).map(|i| (0x0100_0000 | i, 0x2000_0000 | i)).collect(),
+            queued: Vec::new(),
+        };
+        let mut remote = RemoteVehicleLooksState::default();
+        remote.sync_entity(Guid { low: 1, high: 500 });
+        assert!(remote.accept(2, &want));
+
+        let mut lines = Vec::new();
+        for pass in 0..VEHICLE_LOOKS_MAX_APPLY_TRIES {
+            let at = t0 + VEHICLE_LOOKS_RETRY_INTERVAL * u32::from(pass);
+            let step = remote.pass(9, at, |want, awaiting, siren_on| {
+                let have = copy.read().expect("readable");
+                fit_copy(&mut copy, want, have, awaiting, siren_on, body_slot, |_| false)
+            });
+            lines.extend(step.log_line);
+            copy.land();
+            if remote.is_done() {
+                break;
+            }
+        }
+        assert!(remote.is_done(), "still applying after {VEHICLE_LOOKS_MAX_APPLY_TRIES} passes");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains(" applied ") && lines[0].contains("confirmed=64"),
+            "the items fitted past the 64th were never read back: {}",
+            lines[0]
+        );
+        // Every wanted item is on the copy, and nothing is owed.
+        for &(_, item) in &want.parts {
+            assert!(copy.raw.iter().any(|&(_, i)| i == item), "{item:#x} missing");
+        }
+        assert!(!remote.owes_work());
     }
 
     #[test]

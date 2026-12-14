@@ -222,8 +222,26 @@ pub(super) struct ModCompSnapshot {
     pub comp: usize,
     pub kit: u32,
     pub preset: u32,
+    /// Every fitted item read, see [`fitted_parts`]: not capped to the wire's
+    /// [`larp_net::MAX_VEHICLE_LOOKS_PARTS`], so a readback can confirm an item
+    /// that sorts past it. A send caps it (`VehicleLooks::canonicalized`).
     pub parts: Vec<(u32, u32)>,
+    /// `false` when a send has to leave items out.
     pub parts_complete: bool,
+}
+
+/// The fitted `(slot, item)` pairs a mod component holds, zero items dropped
+/// and each item once, in read order, NOT capped to the wire's 64; and whether
+/// they all fit in one send.
+pub(super) fn fitted_parts(raw: &[(u32, u32)]) -> (Vec<(u32, u32)>, bool) {
+    let mut parts: Vec<(u32, u32)> = Vec::with_capacity(raw.len());
+    for &(slot, item) in raw {
+        if item != 0 && !parts.iter().any(|&(_, i)| i == item) {
+            parts.push((slot, item));
+        }
+    }
+    let complete = parts.len() <= larp_net::MAX_VEHICLE_LOOKS_PARTS;
+    (parts, complete)
 }
 
 /// Whether this running image matches the verified 1.0.2.1 `CVehicleModComp`
@@ -380,8 +398,7 @@ pub(super) fn inspect_mod_comp(car: Guid) -> Option<ModCompSnapshot> {
         unlock(token);
         result
     }?;
-    let (parts, parts_complete) =
-        larp_net::order_vehicle_looks_parts(stack_parts[..raw.count].iter().copied());
+    let (parts, parts_complete) = fitted_parts(&stack_parts[..raw.count]);
     Some(ModCompSnapshot {
         road_or_bike: raw.road_or_bike,
         has_draw_handler: raw.has_draw_handler,
