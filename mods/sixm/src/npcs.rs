@@ -51,7 +51,14 @@ const DEAD_KEEP: Duration = Duration::from_secs(20);
 const MAX_TRAFFIC: usize = 40;
 const MAX_ALL: usize = 90;
 const TRAFFIC_SHARE_RADIUS: f32 = 200.0;
-const MOVING_SHARE_RADIUS: f32 = larp_net::server::RELEVANT;
+/// Shared people and parked cars are dropped by the server once their owner
+/// is [`larp_net::server::PED_FAR`] away, silently. Shared farther than that,
+/// a driver or a parked car was dropped, found unshared on the next look and
+/// shared again, every ~2 s for as long as it stayed out there: one driver
+/// 117 times in 90 s, ~10,000 parked-car objects in an hour (2026-12-13,
+/// before both crashes). Share only well inside what the server keeps.
+pub(crate) const KEPT_RADIUS: f32 = larp_net::server::PED_FAR - 30.0;
+const MOVING_SHARE_RADIUS: f32 = KEPT_RADIUS;
 const MAX_NEW_FOOT_PER_SCAN: usize = 6;
 const MAX_NEW_MOVING_PER_SCAN: usize = 4;
 
@@ -118,6 +125,14 @@ pub fn running() -> Vec<(u32, Guid)> {
 /// crashes of 2026-12-13, and nothing said which of these it was).
 fn why_remove(unwanted: bool, stale: bool, riding: bool) -> Option<&'static str> {
     if unwanted { Some("no_observer") } else if stale { Some("dead_too_long") } else if riding { Some("riding_not_driving") } else { None }
+}
+
+#[test]
+fn nothing_is_shared_beyond_where_the_server_keeps_it() {
+    let kept = larp_net::server::PED_FAR;
+    for radius in [SHARE_RADIUS, TRAFFIC_SHARE_RADIUS, MOVING_SHARE_RADIUS, crate::parked::SHARE] {
+        assert!(radius < kept, "shared out to {radius} m, but the server drops at {kept} m");
+    }
 }
 
 #[test]

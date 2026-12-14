@@ -16,7 +16,7 @@ use crate::{objects, puppets, world};
 /// The most parked cars we share at once.
 const MOST: usize = 80;
 /// Shared within this (m) of our player.
-const SHARE: f32 = larp_net::server::RELEVANT;
+pub(crate) const SHARE: f32 = crate::npcs::KEPT_RADIUS;
 const NEW_PER_SCAN: usize = 4;
 /// The most of our own cleared in one look.
 const CLEAR_MOST: usize = 10;
