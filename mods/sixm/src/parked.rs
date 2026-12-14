@@ -236,35 +236,74 @@ pub fn sweep_doubles(m: &Mod) {
 
 static PEOPLE_SWEPT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// What [`sweep_people`] makes of one person.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SweepRole {
+    /// One of our copies: others of its model standing in it go.
+    Copy,
+    /// The game's own, nobody's: taken away when standing in a copy.
+    Candidate,
+    /// The game's own that we share as a walker: it is the original, never
+    /// taken away from under its own object.
+    Shared,
+}
+
+fn sweep_role(copy: bool, shared_by_us: bool) -> SweepRole {
+    if copy {
+        SweepRole::Copy
+    } else if shared_by_us {
+        SweepRole::Shared
+    } else {
+        SweepRole::Candidate
+    }
+}
+
+/// The people [`sweep_people`] takes away: candidates standing within half a
+/// metre of one of our copies of their model, for which `on_foot_unscripted`
+/// holds, at most [`SWEEP_MOST`].
+fn leftovers(
+    people: &[(Guid, SweepRole, u64, Vector3)],
+    mut on_foot_unscripted: impl FnMut(Guid) -> bool,
+) -> Vec<Guid> {
+    let mut out = Vec::new();
+    for &(g, role, model, at) in people {
+        if out.len() >= SWEEP_MOST {
+            break;
+        }
+        if role != SweepRole::Candidate
+            || !people.iter().any(|&(_, r, md, c)| {
+                r == SweepRole::Copy && md == model && c.distance(at) < 0.5
+            })
+            || !on_foot_unscripted(g)
+        {
+            continue;
+        }
+        out.push(g);
+    }
+    out
+}
+
 /// People the same way: a person of one of our copies' model standing in it
 /// (within half a metre), nobody's and on foot, is a copy an earlier load
-/// left behind. It is taken back and retired; the copy stays.
+/// left behind. It is taken back and retired; the copy stays. A walker we
+/// share is ours, not a leftover.
 fn sweep_people(m: &Mod) {
     let player = game::player_ped(m);
-    let mut ours: Vec<(u64, Vector3)> = Vec::new();
-    let mut others: Vec<(Guid, u64, Vector3)> = Vec::new();
+    let mut people: Vec<(Guid, SweepRole, u64, Vector3)> = Vec::new();
     for g in crate::pool::peds().unwrap_or_default() {
         if Some(g) == player || puppets::retired(g) {
             continue;
         }
         let (Some(model), Some(at)) = (world::model_of(m, g), game::coords(m, g)) else { continue };
-        if puppets::is_puppet(g) || crate::objects::is_object(g) || crate::is_ours(g) {
-            ours.push((model, at));
-        } else {
-            others.push((g, model, at));
-        }
+        let copy = puppets::is_puppet(g) || crate::objects::is_object(g) || crate::is_ours(g);
+        people.push((g, sweep_role(copy, crate::npcs::is_shared(g)), model, at));
     }
+    let gone = leftovers(&people, |g| {
+        !m.call(n::IS_ENTITY_A_MISSION_ENTITY, &Args::new().guid(g)).is_some_and(|r| r.bool())
+            && game::in_any_vehicle(m, g) == Some(false)
+    });
     let mut swept = 0u32;
-    for (g, model, at) in others {
-        if swept as usize >= SWEEP_MOST {
-            break;
-        }
-        if !ours.iter().any(|(md, c)| *md == model && c.distance(at) < 0.5)
-            || m.call(n::IS_ENTITY_A_MISSION_ENTITY, &Args::new().guid(g)).is_some_and(|r| r.bool())
-            || game::in_any_vehicle(m, g) != Some(false)
-        {
-            continue;
-        }
+    for g in gone {
         m.call(n::SET_ENTITY_AS_MISSION_ENTITY, &Args::new().guid(g).bool(true).bool(true));
         puppets::retire(m, g);
         swept += 1;
@@ -371,5 +410,33 @@ mod tests {
         assert!(!parked_and_empty(Some(0.0), Some(6), |seat| (seat != 4).then_some(None)));
         let occupant = Guid { low: 42, high: 0 };
         assert!(!parked_and_empty(Some(0.0), Some(6), |seat| Some((seat == 5).then_some(occupant))));
+    }
+
+    /// The Dec 13 review: `sweep_people` had no `npcs::is_shared` test, so a
+    /// walker we share, standing within 0.5 m of a same-model copy, was
+    /// retired from under its own object.
+    #[test]
+    fn a_walker_we_share_standing_in_a_copy_is_not_swept_as_a_leftover() {
+        let model = 0xA3D1_20E9_1264_C899;
+        let at = Vector3::new(100.0, 200.0, 30.0);
+        let near = Vector3::new(100.3, 200.0, 30.0);
+        let copy = Guid { low: 1, high: 10 };
+        let shared = Guid { low: 2, high: 20 };
+        let leftover = Guid { low: 3, high: 30 };
+        let people = vec![
+            (copy, sweep_role(true, false), model, at),
+            (shared, sweep_role(false, true), model, near),
+            (leftover, sweep_role(false, false), model, near),
+        ];
+        assert_eq!(leftovers(&people, |_| true), vec![leftover]);
+
+        // A copy is never swept, even when the walker check says so.
+        assert_eq!(sweep_role(true, true), SweepRole::Copy);
+        // Another model, too far, in a car or a script's: kept.
+        let other_model = vec![people[0], (leftover, SweepRole::Candidate, model + 1, near)];
+        assert!(leftovers(&other_model, |_| true).is_empty());
+        let far = vec![people[0], (leftover, SweepRole::Candidate, model, Vector3::new(101.0, 200.0, 30.0))];
+        assert!(leftovers(&far, |_| true).is_empty());
+        assert!(leftovers(&people, |_| false).is_empty());
     }
 }
