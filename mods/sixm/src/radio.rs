@@ -42,6 +42,10 @@ pub const RADIO_HEARTBEAT_ON_MS: f64 = 2500.0;
 pub const RADIO_HEARTBEAT_OFF_MS: f64 = 5000.0;
 /// Track-time discontinuity that triggers an immediate radio send (ms).
 pub const RADIO_TIME_JUMP_MS: i64 = 1500;
+/// Short settle window (ms) before publishing a power or station change so
+/// wheel scrolling does not blast intermediate stations or trip peers' retune
+/// rate limiters.
+pub const RADIO_STATION_DEBOUNCE_MS: f64 = 350.0;
 /// Periodic emitter re-verification interval (ms).
 pub const RADIO_REVERIFY_MS: f64 = 2000.0;
 /// Grace window after leaving a remote car as passenger where any emitter
@@ -368,6 +372,21 @@ pub fn normalize_radio_reading(
     rad
 }
 
+/// Normalizes a raw emitter reading for sending, suppressing mid-retune
+/// samples (`retune_state == 3`) so transient `OFF` or intermediate station
+/// fields are never broadcast.
+pub fn sample_radio_reading(
+    enabled: bool,
+    station_hash: u32,
+    retuning: bool,
+    track: Option<(u32, u32, f64)>,
+) -> Option<VehicleRadio> {
+    if retuning {
+        return None;
+    }
+    Some(normalize_radio_reading(enabled, station_hash, track))
+}
+
 /// The station whose current track the send path may read: the emitter's
 /// active station, only once its own name hash has read (the pointer passed
 /// that check) and never while the emitter is retuning. Otherwise the station
@@ -378,45 +397,64 @@ pub fn send_track_station(station_ptr: usize, active_hash: u32, retuning: bool) 
 }
 
 /// Decides when to send a [`VehicleRadio`] datagram: immediately on first
-/// read, any enable/station/track change, or `> 1500 ms` track-time jump;
-/// otherwise every `2500 ms` while ON (`5000 ms` while OFF).
+/// read, same-station track change, or `> 1500 ms` track-time jump; after
+/// [`RADIO_STATION_DEBOUNCE_MS`] on a power/station change so wheel scrolling
+/// does not trip peers' retune limiters; otherwise every `2500 ms` while ON
+/// (`5000 ms` while OFF).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RadioSendTracker {
     last_sent: Option<(VehicleRadio, f64)>,
+    pending_station: Option<(bool, u32, f64)>,
 }
 
 impl RadioSendTracker {
-    /// The reading to send now, if one is due. Changes nothing: only
-    /// [`Self::sent`] does, once it has gone out.
-    pub fn due(&self, read: Option<VehicleRadio>, now_ms: f64) -> Option<VehicleRadio> {
-        let r = read?;
-        let due = match self.last_sent {
-            None => true,
-            Some((prev, prev_t)) => {
-                let changed = r.enabled() != prev.enabled()
-                    || r.station_hash != prev.station_hash
-                    || r.has_track() != prev.has_track()
-                    || r.track_sound_hash != prev.track_sound_hash
-                    || r.track_list_hash != prev.track_list_hash;
-                let elapsed_ms = (now_ms - prev_t).max(0.0);
-                let time_jumped = r.has_track() && prev.has_track() && {
-                    let expected = i64::from(prev.track_time_ms) + elapsed_ms.round() as i64;
-                    (i64::from(r.track_time_ms) - expected).abs() > RADIO_TIME_JUMP_MS
-                };
-                let heartbeat = if r.enabled() {
-                    RADIO_HEARTBEAT_ON_MS
-                } else {
-                    RADIO_HEARTBEAT_OFF_MS
-                };
-                changed || time_jumped || elapsed_ms >= heartbeat
-            }
+    /// The reading to send now, if one is due. Only updates local
+    /// station-debounce tracking; [`Self::sent`] records what went out.
+    pub fn due(&mut self, read: Option<VehicleRadio>, now_ms: f64) -> Option<VehicleRadio> {
+        if !now_ms.is_finite() {
+            return None;
+        }
+        let Some(r) = read else {
+            self.pending_station = None;
+            return None;
         };
-        due.then_some(r)
+        let Some((prev, prev_t)) = self.last_sent else {
+            self.pending_station = None;
+            return Some(r);
+        };
+        let key = |v: VehicleRadio| (v.enabled(), if v.enabled() { v.station_hash } else { 0 });
+        let (en, st) = key(r);
+        if (en, st) != key(prev) {
+            let since = match self.pending_station {
+                Some((p_en, p_st, t)) if p_en == en && p_st == st => t,
+                _ => {
+                    self.pending_station = Some((en, st, now_ms));
+                    now_ms
+                }
+            };
+            return ((now_ms - since).max(0.0) >= RADIO_STATION_DEBOUNCE_MS).then_some(r);
+        }
+        self.pending_station = None;
+        let track_changed = r.has_track() != prev.has_track()
+            || r.track_sound_hash != prev.track_sound_hash
+            || r.track_list_hash != prev.track_list_hash;
+        let elapsed_ms = (now_ms - prev_t).max(0.0);
+        let time_jumped = r.has_track() && prev.has_track() && {
+            let expected = i64::from(prev.track_time_ms) + elapsed_ms.round() as i64;
+            (i64::from(r.track_time_ms) - expected).abs() > RADIO_TIME_JUMP_MS
+        };
+        let heartbeat = if r.enabled() {
+            RADIO_HEARTBEAT_ON_MS
+        } else {
+            RADIO_HEARTBEAT_OFF_MS
+        };
+        (track_changed || time_jumped || elapsed_ms >= heartbeat).then_some(r)
     }
 
     /// Records a reading as sent.
     pub fn sent(&mut self, r: VehicleRadio, now_ms: f64) {
         self.last_sent = Some((r, now_ms));
+        self.pending_station = None;
     }
 }
 
@@ -849,7 +887,7 @@ mod engine {
     use larp_mod_api::Guid;
     use larp_net::VehicleRadio;
 
-    use super::{is_concrete_station_hash, normalize_radio_reading, send_track_station};
+    use super::{is_concrete_station_hash, sample_radio_reading, send_track_station};
 
     pub(super) const USER_MIN_ADDR: usize = 0x1_0000;
     const ENTITY_TYPE_OFF: usize = 0x30;
@@ -1276,8 +1314,10 @@ mod engine {
     }
 
     /// Samples a live vehicle's radio directly from its emitter, with the
-    /// fields it was read from. The track is read only as
-    /// [`send_track_station`] allows.
+    /// fields it was read from. Returns `None` when the vehicle has no radio
+    /// or its emitter cannot be read, and `Some((None, raw))` while the
+    /// emitter is mid-retune (`retune_state == 3`) so transient `OFF` or
+    /// intermediate station states are not broadcast.
     ///
     /// # Safety
     /// Caller holds the native lock on the game thread and `veh` is a live
@@ -1286,11 +1326,14 @@ mod engine {
         base: usize,
         caps: Caps,
         veh: usize,
-    ) -> Option<(VehicleRadio, EmitterRead)> {
+    ) -> Option<(Option<VehicleRadio>, EmitterRead)> {
         if !caps.read_ok || !unsafe { veh_has_radio(base, veh) } {
             return None;
         }
         let raw = unsafe { read_emitter(base, veh) }?;
+        if raw.retuning() {
+            return Some((None, raw));
+        }
         let (enabled, station_hash) = (raw.enabled(), raw.station_hash());
         let track = if enabled
             && is_concrete_station_hash(station_hash)
@@ -1302,7 +1345,10 @@ mod engine {
         } else {
             None
         };
-        Some((normalize_radio_reading(enabled, station_hash, track), raw))
+        Some((
+            sample_radio_reading(enabled, station_hash, raw.retuning(), track),
+            raw,
+        ))
     }
 }
 
@@ -1599,12 +1645,17 @@ fn tick_windows(m: &Mod, client: &Client, view: &View, me: u32, now: Instant) {
                     };
                     let read = unsafe { engine::read_vehicle_radio(base, caps, veh) };
                     match read {
-                        Some((_, raw)) => raws.push((target, raw)),
-                        None => st.gate(&mut logs, "not sending: a car we own has no radio", || {
-                            format!("{target}, {ctx}")
-                        }),
+                        Some((radio, raw)) => {
+                            raws.push((target, raw));
+                            reads.push((target, radio));
+                        }
+                        None => {
+                            st.gate(&mut logs, "not sending: a car we own has no radio", || {
+                                format!("{target}, {ctx}")
+                            });
+                            reads.push((target, None));
+                        }
                     }
-                    reads.push((target, read.map(|(radio, _)| radio)));
                 }
                 let picked = pick_radio_sends(
                     &mut st.send_trackers,
@@ -2121,19 +2172,28 @@ mod tests {
         let r_jump = song_radio(0x1111, 0x3333, 16_000);
         assert_eq!(step(&mut tracker, Some(r_jump), 4000.0), Some(r_jump));
 
-        // Station change triggers immediate send.
+        // Station change debounces until settled for RADIO_STATION_DEBOUNCE_MS.
         let r_st = song_radio(0x9999, 0x3333, 16_100);
-        assert_eq!(step(&mut tracker, Some(r_st), 4100.0), Some(r_st));
+        assert_eq!(step(&mut tracker, Some(r_st), 4100.0), None);
+        assert_eq!(
+            step(&mut tracker, Some(r_st), 4100.0 + RADIO_STATION_DEBOUNCE_MS - 50.0),
+            None
+        );
+        let st_sent_t = 4100.0 + RADIO_STATION_DEBOUNCE_MS;
+        assert_eq!(step(&mut tracker, Some(r_st), st_sent_t), Some(r_st));
 
-        // Track change triggers immediate send.
+        // Same-station track change triggers immediate send.
         let r_trk = song_radio(0x9999, 0x4444, 0);
-        assert_eq!(step(&mut tracker, Some(r_trk), 4200.0), Some(r_trk));
+        assert_eq!(step(&mut tracker, Some(r_trk), st_sent_t + 100.0), Some(r_trk));
 
-        // Power off triggers immediate send, then waits 5000 ms for OFF heartbeat.
+        // Power off debounces, then waits 5000 ms for OFF heartbeat.
         let r_off = VehicleRadio::default();
-        assert_eq!(step(&mut tracker, Some(r_off), 4300.0), Some(r_off));
-        assert_eq!(step(&mut tracker, Some(r_off), 8000.0), None);
-        assert_eq!(step(&mut tracker, Some(r_off), 9300.0), Some(r_off));
+        let off_start = st_sent_t + 200.0;
+        assert_eq!(step(&mut tracker, Some(r_off), off_start), None);
+        let off_sent = off_start + RADIO_STATION_DEBOUNCE_MS;
+        assert_eq!(step(&mut tracker, Some(r_off), off_sent), Some(r_off));
+        assert_eq!(step(&mut tracker, Some(r_off), off_sent + 3700.0), None);
+        assert_eq!(step(&mut tracker, Some(r_off), off_sent + 5000.0), Some(r_off));
     }
 
     #[test]
@@ -2874,8 +2934,20 @@ mod tests {
         let first_ids: Vec<EntityRef> = first[1..].iter().map(|s| s.0).collect();
         assert_eq!(first_ids, (1..=7).map(EntityRef::Object).collect::<Vec<_>>());
         // Those not sent were not marked: still due.
-        assert!(trackers[&EntityRef::Object(8)].due(reads[7].1, 0.0).is_some());
-        assert!(trackers[&EntityRef::Object(1)].due(reads[0].1, 0.0).is_none());
+        assert!(
+            trackers
+                .get_mut(&EntityRef::Object(8))
+                .unwrap()
+                .due(reads[7].1, 0.0)
+                .is_some()
+        );
+        assert!(
+            trackers
+                .get_mut(&EntityRef::Object(1))
+                .unwrap()
+                .due(reads[0].1, 0.0)
+                .is_none()
+        );
 
         // Every 50 ms tick until just before the first heartbeat (2500 ms):
         // every car goes out once, none twice, and no second holds more than
@@ -3089,5 +3161,102 @@ mod tests {
             assert_eq!(over.track_time_ms, 0);
             assert!(over.track_time_valid());
         }
+    }
+
+    #[test]
+    fn mid_retune_reading_is_suppressed_instead_of_blasting_off() {
+        // While `retune_state == 3`, emitter fields are in flux (often reading
+        // `on=0` or `HASH_RADIO_OFF`); suppress sending completely.
+        assert_eq!(sample_radio_reading(false, 0, true, None), None);
+        assert_eq!(sample_radio_reading(true, HASH_RADIO_OFF, true, None), None);
+        assert_eq!(
+            sample_radio_reading(true, 0xAAAA, true, Some((0x11, 0x22, 10.0))),
+            None
+        );
+
+        // Once retune completes (`retuning == false`), readings publish normally.
+        let settled = sample_radio_reading(true, 0xAAAA, false, Some((0x11, 0x22, 10.0)));
+        assert!(settled.is_some_and(|r| r.enabled() && r.station_hash == 0xAAAA && r.has_track()));
+    }
+
+    #[test]
+    fn wheel_scroll_debounce_absorbs_rapid_station_changes_and_preserves_peer_limiter() {
+        let mut tracker = RadioSendTracker::default();
+        let mut apply = RadioApply::default();
+        let mut peer_lim = PeerRetuneLimiter::default();
+
+        // Initial station sends immediately and applies on the peer.
+        let st0 = song_radio(0x1001, 1, 5_000);
+        let sent0 = step(&mut tracker, Some(st0), 1_000.0).expect("first read sends at once");
+        assert_eq!(
+            apply.plan_emitter(&sent0, false, 0, true, 1_000.0, &mut peer_lim),
+            RadioEmitterAction::TuneOn(0x1001)
+        );
+        // Local peer observes 0x1001.
+        assert_eq!(
+            apply.plan_emitter(&sent0, true, 0x1001, true, 1_050.0, &mut peer_lim),
+            RadioEmitterAction::None
+        );
+
+        // Driver rapidly scrolls through 6 slots (including OFF) every 200 ms,
+        // crossing the 2500 ms ON heartbeat boundary mid-scroll too.
+        let scroll = [
+            (3_400.0, song_radio(0x1002, 2, 0)),
+            (3_600.0, song_radio(0x1003, 3, 0)),
+            (3_800.0, VehicleRadio::default()), // passing over OFF slot
+            (4_000.0, song_radio(0x1004, 4, 0)),
+            (4_200.0, song_radio(0x1005, 5, 0)),
+            (4_400.0, song_radio(0x1006, 6, 1_000)),
+        ];
+        let mut emitted = Vec::new();
+        for &(start_ms, rad) in &scroll {
+            for dt in [0.0, 50.0, 100.0, 150.0] {
+                let t = start_ms + dt;
+                if let Some(s) = step(&mut tracker, Some(rad), t) {
+                    emitted.push((t, s));
+                }
+            }
+        }
+        assert!(
+            emitted.is_empty(),
+            "intermediate wheel-scroll stations leaked: {emitted:?}"
+        );
+
+        // Mid-retune (`None`) during debounce resets the settle timer so an
+        // in-flux station cannot sneak out early.
+        assert_eq!(step(&mut tracker, None, 4_600.0), None);
+        let final_st = song_radio(0x1006, 6, 1_250);
+        assert_eq!(step(&mut tracker, Some(final_st), 4_650.0), None);
+        assert_eq!(
+            step(&mut tracker, Some(final_st), 4_650.0 + RADIO_STATION_DEBOUNCE_MS - 50.0),
+            None
+        );
+        // Once stable for the full debounce window, exactly one update goes out
+        // and the peer applies it without hitting PeerRetuneLimiter.
+        let settled_t = 4_650.0 + RADIO_STATION_DEBOUNCE_MS;
+        let sent_final = step(&mut tracker, Some(final_st), settled_t)
+            .expect("settled destination station must send");
+        assert_eq!(sent_final.station_hash, 0x1006);
+        assert_eq!(
+            apply.plan_emitter(&sent_final, true, 0x1001, true, settled_t, &mut peer_lim),
+            RadioEmitterAction::TuneOn(0x1006)
+        );
+
+        // Scrolling away and back to the already-sent station emits nothing.
+        assert_eq!(
+            step(&mut tracker, Some(song_radio(0x1007, 7, 0)), settled_t + 100.0),
+            None
+        );
+        assert_eq!(
+            step(&mut tracker, Some(song_radio(0x1006, 6, 1_450)), settled_t + 200.0),
+            None
+        );
+
+        // Same-station track change still sends immediately without waiting for debounce.
+        let next_song = song_radio(0x1006, 99, 0);
+        assert_eq!(
+            step(&mut tracker, Some(next_song), settled_t + 250.0),
+            Some(next_song)
+        );
     }
 }
