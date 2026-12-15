@@ -566,6 +566,17 @@ fn check_population_range(join: f32, leave: f32) -> Result<PopulationRange, &'st
     Ok(PopulationRange { join, leave })
 }
 
+fn resolve_leader_key(found: Option<&larp_net::PlayerInfo>, who: &str) -> Result<String, String> {
+    match found {
+        Some(p) if p.is_guest() || !is_key(&p.key) => {
+            Err(format!("`{}` has no verified key (guests cannot be set as population_leader)", p.name))
+        }
+        Some(p) => Ok(p.key.clone()),
+        None if is_key(who) => Ok(who.to_ascii_lowercase()),
+        None => Err(format!("no player `{who}` in (`players` lists them)")),
+    }
+}
+
 /// `leader`, `leader <player|key>`, `leader off`: who runs the people and
 /// traffic of the group they are in, until the server stops.
 fn leader_command(server: &larp_net::server::Server, rest: &str) -> String {
@@ -584,10 +595,9 @@ fn leader_command(server: &larp_net::server::Server, rest: &str) -> String {
             format!("{earliest} (until the server stops)")
         }
         who => {
-            let key = match find_player(server, who) {
-                Some(p) => p.key,
-                None if is_key(who) => who.to_ascii_lowercase(),
-                None => return format!("no player `{who}` in (`players` lists them)"),
+            let key = match resolve_leader_key(find_player(server, who).as_ref(), who) {
+                Ok(key) => key,
+                Err(why) => return why,
             };
             server.set_population_leader(Some(key.clone()));
             format!("{key} leads the group they are in until the server stops; \
@@ -1946,5 +1956,28 @@ mod path_tests {
         assert!(check_population_range(f32::INFINITY, f32::INFINITY).is_err());
         assert!(check_population_range(f32::NAN, 500.0).is_err());
         assert!(check_population_range(400.0, f32::NAN).is_err());
+    }
+
+    #[test]
+    fn leader_command_rejects_guest_players() {
+        let guest = larp_net::PlayerInfo {
+            id: 1,
+            name: "visitor".into(),
+            key: "guest:0123456789abcdef0123456789abcdef".into(),
+            fluxer: None,
+        };
+        let err = resolve_leader_key(Some(&guest), "visitor").unwrap_err();
+        assert!(!err.contains("population_leader = \"guest:"), "must not suggest unbootable guest key: {err}");
+
+        let valid_key = "a".repeat(64);
+        let verified = larp_net::PlayerInfo {
+            id: 2,
+            name: "verified".into(),
+            key: valid_key.clone(),
+            fluxer: None,
+        };
+        assert_eq!(resolve_leader_key(Some(&verified), "verified").unwrap(), valid_key);
+        assert_eq!(resolve_leader_key(None, &"A".repeat(64)).unwrap(), valid_key);
+        assert!(resolve_leader_key(None, "guest:0123").is_err());
     }
 }
