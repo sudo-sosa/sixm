@@ -78,7 +78,7 @@ const COPY: Guid = Guid { low: 7201, high: 2 };
 
 fn fresh(name: &str) -> (Mod, std::sync::MutexGuard<'static, ()>) {
     let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
-    *guard() = Guard { on: None, cleared_at: None };
+    *guard() = Guard { on: None, cleared_at: None, apart: Vec::new() };
     HOST.with_borrow_mut(|h| *h = Host { player: Some(ME), in_vehicle: Some(COPY), ..Host::default() });
     (Mod::new(&API, name).unwrap(), turn)
 }
@@ -90,10 +90,11 @@ fn knock_offs() -> Vec<u64> {
         .map(|(_, args)| args[2]).collect())
 }
 
-fn no_collisions() -> Vec<(Guid, Guid)> {
+/// Each no-collision call: the two vehicles and its last argument.
+fn no_collisions() -> Vec<(Guid, Guid, bool)> {
     HOST.with_borrow(|h| h.calls.iter()
         .filter(|(hash, _)| *hash == n::SET_ENTITY_NO_COLLISION_ENTITY)
-        .map(|(_, args)| (guid_at(args, 0), guid_at(args, 2))).collect())
+        .map(|(_, args)| (guid_at(args, 0), guid_at(args, 2), args[4] != 0)).collect())
 }
 
 #[test]
@@ -144,9 +145,31 @@ fn only_the_games_own_traffic_by_the_copy_is_kept_from_it_once_a_second() {
     assert!(no_collisions().is_empty());
     riding(&m, ME, COPY);
     tick_with(&m, now, around);
-    assert_eq!(no_collisions(), vec![(COPY, traffic), (traffic, COPY)], "both ways, traffic only");
+    // Both ways, traffic only, with the flag that keeps them apart (false).
+    assert_eq!(no_collisions(), vec![(COPY, traffic, false), (traffic, COPY, false)], "both ways, traffic only");
     tick_with(&m, now + Duration::from_millis(500), around);
     assert_eq!(no_collisions().len(), 2, "not again within the second");
     tick_with(&m, now + CLEAR_EVERY, around);
     assert_eq!(no_collisions().len(), 4, "asked again after a second");
+}
+
+#[test]
+fn traffic_kept_apart_collides_again_once_past_or_when_the_rider_leaves() {
+    let (m, _turn) = fresh("rider-guard-collide-again");
+    let near = Guid { low: 7501, high: 5 };
+    let past = Guid { low: 7502, high: 5 };
+    HOST.with_borrow_mut(|h| { h.population.insert(near, 5); h.population.insert(past, 5); });
+    let now = Instant::now();
+    riding(&m, ME, COPY);
+    tick_with(&m, now, || Some(vec![near, past]));
+    assert_eq!(no_collisions(), vec![(COPY, near, false), (near, COPY, false), (COPY, past, false), (past, COPY, false)]);
+    // A second later only `near` is still by the copy: `past` collides again.
+    tick_with(&m, now + CLEAR_EVERY, || Some(vec![near]));
+    assert_eq!(no_collisions()[4..], [(COPY, near, false), (near, COPY, false), (COPY, past, true), (past, COPY, true)]);
+    // Off the bike: `near` collides again too, once.
+    HOST.with_borrow_mut(|h| h.in_vehicle = None);
+    tick_with(&m, now + CLEAR_EVERY * 2, || Some(vec![near]));
+    tick_with(&m, now + CLEAR_EVERY * 3, || Some(vec![near]));
+    assert_eq!(no_collisions()[8..], [(COPY, near, true), (near, COPY, true)]);
+    assert!(guard().apart.is_empty());
 }
