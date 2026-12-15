@@ -143,10 +143,119 @@ fn each_removal_has_its_own_reason() {
     assert_eq!(why_remove(true, true, true, true), Some("no_observer"));
 }
 
-/// One line in our log, and in the server's while crash reports are on.
-fn tell(m: &Mod, client: &Client, text: String) {
-    m.log(&text);
-    if crate::crash::enabled() { client.emit("sixm:stats", vec![format!("ev=npc_why {}", stats_safe(&text)).into()]); }
+fn npc_why_opt_in_from(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// Explicit opt-in flag (`SIXM_NPC_WHY=1`, off by default) for verbose NPC
+/// share/take-back diagnostics.
+fn npc_why_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| npc_why_opt_in_from(std::env::var("SIXM_NPC_WHY").ok().as_deref()))
+}
+
+struct WhyBucket {
+    burst: u32,
+    per_sec: u32,
+    micro: u64,
+    at: Option<Instant>,
+}
+
+impl WhyBucket {
+    const fn new(burst: u32, per_sec: u32) -> Self {
+        Self { burst, per_sec, micro: 0, at: None }
+    }
+
+    fn take(&mut self, now: Instant) -> bool {
+        const ONE: u64 = 1_000_000;
+        let full = u64::from(self.burst) * ONE;
+        let micro = self.at.map_or(full, |at| {
+            let add = u64::try_from(now.saturating_duration_since(at).as_micros())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(u64::from(self.per_sec));
+            self.micro.saturating_add(add).min(full)
+        });
+        self.at = Some(now);
+        if micro < ONE {
+            self.micro = micro;
+            return false;
+        }
+        self.micro = micro - ONE;
+        true
+    }
+}
+
+struct NpcWhyGate {
+    log: WhyBucket,
+    stats: WhyBucket,
+}
+
+impl NpcWhyGate {
+    const LOG_BURST: u32 = 16;
+    const LOG_PER_SEC: u32 = 4;
+    /// Well below server `Limit::default()` (`burst: 60, every: 50ms`) so even
+    /// an opted-in mass disconnect never drops subsequent events or commands.
+    const STATS_BURST: u32 = 8;
+    const STATS_PER_SEC: u32 = 2;
+
+    const fn new() -> Self {
+        Self {
+            log: WhyBucket::new(Self::LOG_BURST, Self::LOG_PER_SEC),
+            stats: WhyBucket::new(Self::STATS_BURST, Self::STATS_PER_SEC),
+        }
+    }
+
+    fn allow(&mut self, opt_in: bool, crash_enabled: bool, now: Instant) -> (bool, bool) {
+        if !opt_in {
+            return (false, false);
+        }
+        let do_log = self.log.take(now);
+        let do_stats = crash_enabled && self.stats.take(now);
+        (do_log, do_stats)
+    }
+}
+
+static NPC_WHY_GATE: Mutex<NpcWhyGate> = Mutex::new(NpcWhyGate::new());
+
+fn tell_with(
+    gate: &mut NpcWhyGate,
+    opt_in: bool,
+    crash_enabled: bool,
+    now: Instant,
+    make_text: impl FnOnce() -> String,
+    log: impl FnOnce(&str),
+    emit_stats: impl FnOnce(String),
+) {
+    let (do_log, do_stats) = gate.allow(opt_in, crash_enabled, now);
+    if !do_log && !do_stats {
+        return;
+    }
+    let text = make_text();
+    if do_log {
+        log(&text);
+    }
+    if do_stats {
+        emit_stats(format!("ev=npc_why {}", stats_safe(&text)));
+    }
+}
+
+/// Diagnostic line for NPC share/take-back reasons, gated behind `SIXM_NPC_WHY=1`
+/// and rate-limited so disconnects/take-backs never burst `sixm:stats`.
+fn tell(m: &Mod, client: &Client, make_text: impl FnOnce() -> String) {
+    let opt_in = npc_why_enabled();
+    if !opt_in {
+        return;
+    }
+    let mut gate = NPC_WHY_GATE.lock().unwrap_or_else(|e| e.into_inner());
+    tell_with(
+        &mut gate,
+        opt_in,
+        crate::crash::enabled(),
+        Instant::now(),
+        make_text,
+        |text| m.log(text),
+        |line| client.emit("sixm:stats", vec![line.into()]),
+    );
 }
 
 /// `text` as the server's `stats` resource will print it. It prints a line
@@ -724,7 +833,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             let Some(actual)=world::model_of(m,guid) else {continue};
             if actual==0 {continue}
             if actual!=object.model {
-                tell(m, client, format!("npcs: object {id} taken back (model_changed) ped {guid} model {actual:x} shared as {:x}", object.model));
+                tell(m, client, || format!("npcs: object {id} taken back (model_changed) ped {guid} model {actual:x} shared as {:x}", object.model));
                 client.remove_object(*id);
                 continue;
             }
@@ -762,7 +871,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
                 if let Some(car) = made {
                     puppets::retire_car(m, car);
                 }
-                tell(m, client, format!("npcs: object {id} taken back (unmatched: pending={} known={known} clone={}) model {:x}",
+                tell(m, client, || format!("npcs: object {id} taken back (unmatched: pending={} known={known} clone={}) model {:x}",
                     pending.is_some(), ped.is_some(), object.model));
                 client.remove_object(*id);
             }
@@ -772,10 +881,12 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     // asked, say so: the server's pass writes no line for a person it
     // removes or hands on, so such an object ended without a word anywhere.
     for (id, g, since) in with(|s| s.refresh_owned(&ours)) {
-        let how = view.objects.get(&id).map_or_else(|| "removed".to_string(), |o| format!("handed to #{}", o.owner));
-        let far = game::coords(m, g).map_or_else(|| "?".to_string(), |c| format!("{:.0}", c.distance(here)));
-        tell(m, client, format!("npcs: object {id} ended by the server ({how}) ped {g} after {:.1}s, {far} m from us",
-            now.saturating_duration_since(since).as_secs_f32()));
+        tell(m, client, || {
+            let how = view.objects.get(&id).map_or_else(|| "removed".to_string(), |o| format!("handed to #{}", o.owner));
+            let far = game::coords(m, g).map_or_else(|| "?".to_string(), |c| format!("{:.0}", c.distance(here)));
+            format!("npcs: object {id} ended by the server ({how}) ped {g} after {:.1}s, {far} m from us",
+                now.saturating_duration_since(since).as_secs_f32())
+        });
     }
     with(|s| s.pending.retain(|_, (_, at, ..)| at.elapsed() < PENDING_WAIT));
 
@@ -783,9 +894,11 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     let mine: Vec<_> = with(|s| s.mine.iter().map(|(id, x)| (*id, x.guid, x.last_sent, x.dead_since, x.remove_requested, x.since)).collect());
     let request_remove = |id: u32, g: Guid, since: Instant, why: &str| {
         if with(|s| s.mine.get_mut(&id).is_some_and(|mine| mine.ask_remove(now))) {
-            let model = world::model_of(m, g).map_or_else(|| "?".to_string(), |v| format!("{v:x}"));
-            tell(m, client, format!("npcs: object {id} taken back ({why}) ped {g} model {model} after {:.1}s",
-                now.saturating_duration_since(since).as_secs_f32()));
+            tell(m, client, || {
+                let model = world::model_of(m, g).map_or_else(|| "?".to_string(), |v| format!("{v:x}"));
+                format!("npcs: object {id} taken back ({why}) ped {g} model {model} after {:.1}s",
+                    now.saturating_duration_since(since).as_secs_f32())
+            });
             client.remove_object(id);
         }
     };
@@ -970,7 +1083,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
 }
 
 fn share(m: &Mod, client: &Client, kind: &str, g: Guid, model: u64, c: Vector3, heading: f32, now: Instant) {
-    tell(m, client, format!("npcs: sharing {kind} ped {g} model {model:x} at {:.1},{:.1},{:.1}", c.x, c.y, c.z));
+    tell(m, client, || format!("npcs: sharing {kind} ped {g} model {model:x} at {:.1},{:.1},{:.1}", c.x, c.y, c.z));
     let tag = with(|s| {
         s.next_tag = s.next_tag.wrapping_add(1).max(1);
         s.pending.insert(s.next_tag, (g, now, model, [c.x,c.y,c.z]));
@@ -1133,6 +1246,70 @@ mod tests {
         }
         assert!(stats_safe("npcs: sharing driver ped x at -1204.5,3.0,12.2").ends_with("at -1204.5 3.0 12.2"));
         assert!(stats_prints(&format!("ev=npc_why {}", stats_safe(&"x".repeat(1000)))));
+    }
+
+    #[test]
+    fn npc_why_is_off_by_default_and_never_bursts_stats_on_disconnect() {
+        assert!(!npc_why_opt_in_from(None));
+        assert!(!npc_why_opt_in_from(Some("")));
+        assert!(!npc_why_opt_in_from(Some("0")));
+        assert!(!npc_why_opt_in_from(Some("false")));
+        assert!(npc_why_opt_in_from(Some("1")));
+
+        // Default (opt-in off): neither formats, nor logs locally, nor emits sixm:stats
+        // even when crash reporting is enabled.
+        let t0 = Instant::now();
+        let mut gate = NpcWhyGate::new();
+        let mut built = 0usize;
+        let mut logged = 0usize;
+        let mut emitted = 0usize;
+        for _ in 0..72 {
+            tell_with(
+                &mut gate,
+                false,
+                true,
+                t0,
+                || { built += 1; "npcs: object 1 taken back (no_observer)".into() },
+                |_| logged += 1,
+                |_| emitted += 1,
+            );
+        }
+        assert_eq!((built, logged, emitted), (0, 0, 0), "npc_why must stay silent by default");
+
+        // Opted-in: a 72-object disconnect burst within 3 ms stays strictly bounded
+        // below the server's token bucket (burst 60) and refills over time.
+        let mut gate = NpcWhyGate::new();
+        let mut logged = 0usize;
+        let mut emitted = Vec::new();
+        for i in 0..72 {
+            let now = t0 + Duration::from_micros(i * 40);
+            tell_with(
+                &mut gate,
+                true,
+                true,
+                now,
+                || format!("npcs: object {i} taken back (no_observer)"),
+                |_| logged += 1,
+                |line| emitted.push(line),
+            );
+        }
+        assert_eq!(logged, NpcWhyGate::LOG_BURST as usize);
+        assert_eq!(emitted.len(), NpcWhyGate::STATS_BURST as usize);
+        assert!(emitted.iter().all(|s| stats_prints(s)), "emitted stats must pass filter");
+
+        // Refills cleanly one second after the burst, and respects crash_enabled = false.
+        let t1 = t0 + Duration::from_micros(71 * 40) + Duration::from_secs(1);
+        let mut refilled_stats = 0usize;
+        for _ in 0..10 {
+            tell_with(&mut gate, true, true, t1, || "npcs: ok".into(), |_| {}, |_| refilled_stats += 1);
+        }
+        assert_eq!(refilled_stats, NpcWhyGate::STATS_PER_SEC as usize);
+
+        let t2 = t1 + Duration::from_secs(5);
+        let mut stats_when_crash_off = 0usize;
+        let mut log_when_crash_off = 0usize;
+        tell_with(&mut gate, true, false, t2, || "npcs: ok".into(), |_| log_when_crash_off += 1, |_| stats_when_crash_off += 1);
+        assert_eq!((log_when_crash_off, stats_when_crash_off), (1, 0));
     }
 
     #[test]
