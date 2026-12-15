@@ -274,13 +274,18 @@ pub fn update(
         return Ok(report);
     }
     // The first part of a path: its resource folder (or a file at the top).
+    // With a record, it alone says what this server had: the history lists
+    // this build's own files too, so a resource new in this build would pass
+    // for one the host deleted and never come. A server set up before the
+    // record existed has only the history to go by.
     let top = |path: &str| path.split('/').next().unwrap_or(path).to_owned();
     let shipped_before = |top: &str| {
         let under = |p: &str| p == top || p.starts_with(&format!("{top}/"));
         record.files.keys().any(|p| under(p))
-            || history
-                .lines()
-                .any(|l| l.split_once(' ').is_some_and(|(p, _)| under(p)))
+            || (!had_record
+                && history
+                    .lines()
+                    .any(|l| l.split_once(' ').is_some_and(|(p, _)| under(p))))
     };
     let replace = replace && record.build <= build;
     report.newer = record.build > build;
@@ -758,6 +763,80 @@ mod tests {
         assert_eq!(read(&d, "chat/server.luau"), "chat 2");
         // An older build starting says so and changes nothing.
         assert!(update(&d, 187, v1, "", true, When::Start).unwrap().newer);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn newly_bundled_resource_is_installed_on_start_even_when_listed_in_history() {
+        let d = temp("new-in-history");
+        let v1: &[(&str, &str)] = &[
+            ("chat/server.luau", "chat 1"),
+            ("weapons/server.luau", "weapons 1"),
+        ];
+        update(&d, 190, v1, "", true, When::Init).unwrap();
+        // Host intentionally deletes `weapons/`.
+        std::fs::remove_dir_all(d.join("weapons")).unwrap();
+
+        let v2: &[(&str, &str)] = &[
+            ("chat/server.luau", "chat 2"),
+            ("weapons/server.luau", "weapons 2"),
+            ("sessions/server.luau", "sessions 1"),
+        ];
+        // Realistic shipped-resources.txt contains this build's newly bundled files too.
+        let history = format!(
+            "chat/server.luau {}\nchat/server.luau {}\nweapons/server.luau {}\nweapons/server.luau {}\nsessions/server.luau {}\n",
+            text_hash(b"chat 1"),
+            text_hash(b"chat 2"),
+            text_hash(b"weapons 1"),
+            text_hash(b"weapons 2"),
+            text_hash(b"sessions 1"),
+        );
+
+        let r = update(&d, 191, v2, &history, true, When::Start).unwrap();
+        assert_eq!(r.replaced, ["chat/server.luau"]);
+        assert_eq!(
+            r.written,
+            ["sessions/server.luau"],
+            "newly bundled resource must auto-install on existing servers"
+        );
+        assert_eq!(read(&d, "sessions/server.luau"), "sessions 1");
+        assert!(!d.join("weapons").exists(), "host-deleted resource must stay removed");
+
+        // Once installed and recorded, deleting sessions/ is respected on future upgrades.
+        std::fs::remove_dir_all(d.join("sessions")).unwrap();
+        let v3: &[(&str, &str)] = &[
+            ("chat/server.luau", "chat 3"),
+            ("weapons/server.luau", "weapons 3"),
+            ("sessions/server.luau", "sessions 2"),
+        ];
+        let r2 = update(&d, 192, v3, &history, true, When::Start).unwrap();
+        assert_eq!(r2.replaced, ["chat/server.luau"]);
+        assert!(r2.written.is_empty(), "host-deleted sessions/ must stay removed on next upgrade");
+        assert!(!d.join("sessions").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn without_a_record_a_resource_in_the_history_and_gone_stays_removed() {
+        // A server set up before the record existed: only the history says
+        // what came before.
+        let d = temp("no-record");
+        std::fs::create_dir_all(d.join("chat")).unwrap();
+        std::fs::write(d.join("chat/server.luau"), "chat 1").unwrap();
+        let history = format!(
+            "chat/server.luau {}\nweapons/server.luau {}\n",
+            text_hash(b"chat 1"),
+            text_hash(b"weapons 1"),
+        );
+        let v2: &[(&str, &str)] = &[
+            ("chat/server.luau", "chat 2"),
+            ("weapons/server.luau", "weapons 2"),
+            ("race/server.luau", "race"),
+        ];
+        let r = update(&d, 191, v2, &history, true, When::Start).unwrap();
+        assert_eq!(r.replaced, ["chat/server.luau"]);
+        assert_eq!(r.written, ["race/server.luau"], "deleted by the host before there was a record");
+        assert!(!d.join("weapons").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 
