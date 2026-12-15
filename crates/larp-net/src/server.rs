@@ -481,7 +481,7 @@ impl ObjectRelay {
                     return None;
                 }
             } else if let (Some(prev_time), Some(prev_at)) = (self.last_time, self.updated) {
-                let elapsed_ms = (now.saturating_duration_since(prev_at).as_millis().min(60_000) as u32).max(1);
+                let elapsed_ms = (now.saturating_duration_since(prev_at).as_millis().min(1 << 30) as u32).max(1);
                 let target = prev_time.wrapping_add(elapsed_ms);
                 self.time_offset = target.wrapping_sub(raw_time);
             }
@@ -3473,6 +3473,20 @@ mod object_window_tests {
         assert_eq!(
             relay.accept(3, 30, 2, 5_000_050, t_handoff_2 + Duration::from_millis(50)),
             Some((6, 900_255))
+        );
+    }
+
+    #[test]
+    fn object_relay_preserves_real_elapsed_time_after_long_idle_handoff() {
+        let mut relay = ObjectRelay::default();
+        let t0 = Instant::now();
+        assert_eq!(relay.accept(1, 10, 1, 50_000, t0), Some((1, 50_000)));
+        // Handoff after 120 s idle must advance output time by 120_000 ms, not clamp at 60_000 ms.
+        let t_idle = t0 + Duration::from_secs(120);
+        assert_eq!(relay.accept(2, 20, 1, 1_000, t_idle), Some((2, 170_000)));
+        assert_eq!(
+            relay.accept(2, 20, 2, 1_050, t_idle + Duration::from_millis(50)),
+            Some((3, 170_050))
         );
     }
 }
