@@ -74,6 +74,20 @@ mod tests {
         }
     }
 
+    fn wait_within(c: &Client, limit: Duration, what: impl Fn(&View) -> bool) -> Option<View> {
+        let until = Instant::now() + limit;
+        loop {
+            let v = c.view();
+            if what(&v) {
+                return Some(v);
+            }
+            if Instant::now() > until {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Its number, once the server has given it one.
     fn id_of(c: &Client) -> u32 {
         wait_for(c, |v| v.id.is_some()).id.unwrap()
@@ -1952,7 +1966,6 @@ mod tests {
         drop((a, b));
     }
 
-    /// Car radio datagrams reach nearby peers in the same zone for both a
     /// In a small session a player between `RELEVANT` and the 450 m the games
     /// keep others shown still gets every state, not one a second.
     #[test]
@@ -1960,25 +1973,37 @@ mod tests {
         let (_rt, _server, addr) = serve();
         let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
         let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
-        wait_for(&a, |v| v.players.len() == 2);
-        let ib = wait_for(&b, |v| v.players.len() == 2).id.unwrap();
+        let va = wait_within(&a, Duration::from_secs(5), |v| v.players.len() == 1);
+        assert!(va.is_some(), "alice should see bob in View::players");
+        let vb = wait_within(&b, Duration::from_secs(5), |v| v.players.len() == 1);
+        let ib = vb.expect("bob should see alice in View::players").id.unwrap();
         a.send_state(PlayerState { seq: 1, pos: [0.0, 0.0, 0.0], ..PlayerState::default() });
         let far = server::RELEVANT + 30.0;
         assert!(far < server::SMALL_RELEVANT);
         b.send_state(PlayerState { seq: 1, pos: [far, 0.0, 0.0], ..PlayerState::default() });
-        wait_for(&a, |v| v.states.get(&ib).is_some_and(|s| s.0.seq == 1));
+        assert!(
+            wait_within(&a, Duration::from_secs(5), |v| v.states.get(&ib).is_some_and(|s| s.0.seq == 1)).is_some(),
+            "initial state seq 1 should arrive"
+        );
         // Let both feeds be put in order with both places known.
         std::thread::sleep(Duration::from_millis(300));
+        let burst_start = Instant::now();
         for seq in 2..=6 {
             b.send_state(PlayerState { seq, pos: [far + seq as f32, 0.0, 0.0], ..PlayerState::default() });
+            assert!(
+                wait_within(&a, Duration::from_millis(500), |v| v.states.get(&ib).is_some_and(|s| s.0.seq == seq)).is_some(),
+                "expected seq {seq} past RELEVANT in small session"
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
-        // Without the small session only one a second would come this far:
-        // the newest would still be the first.
-        std::thread::sleep(Duration::from_millis(150));
-        assert_eq!(a.view().states[&ib].0.seq, 6);
+        assert!(
+            burst_start.elapsed() < server::FAR_EVERY,
+            "all seq 2..=6 must arrive faster than FAR_EVERY ({:?})",
+            burst_start.elapsed()
+        );
     }
 
+    /// Car radio datagrams reach nearby peers in the same zone for both a
     /// player's own car and a shared vehicle, enforcing ownership and zones.
     #[test]
     fn radio_reaches_nearby_peers_and_enforces_ownership_and_zones() {
