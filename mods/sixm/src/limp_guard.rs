@@ -170,8 +170,10 @@ pub(super) fn flush(m: &larp_mod_api::Mod) {
         LOOKUPS_SAID.store(true, Ordering::Relaxed);
         m.log(lookups_line(found.is_some()));
     }
-    let sum = LINES.try_lock().ok().and_then(|mut l| l.sum(HELD.load(Ordering::Relaxed), std::time::Instant::now()));
-    if let Some(line) = sum { m.log(&line); }
+    let lines = LINES.try_lock().ok().map(|mut l| l.flush_lines(HELD.load(Ordering::Relaxed), std::time::Instant::now()));
+    if let Some(lines) = lines {
+        for line in lines { m.log(&line); }
+    }
     if !ENABLED.load(Ordering::Relaxed) || SEEN.load(Ordering::Relaxed) == 0 { return; }
     {
         let Ok(mut last) = LAST.try_lock() else { return; };
@@ -210,15 +212,15 @@ impl Clear {
     }
 }
 
-/// The lines for those clears: a burst is written whole, a crowd that keeps
-/// on is counted and summed up at a tick.
-struct Lines { milli: u32, at: Option<std::time::Instant>, n: u32, skipped: [u32; 2], summed: Option<std::time::Instant>, held: u32 }
+/// The lines for those clears: a burst is queued and flushed on a tick, a crowd
+/// that keeps on is counted and summed up at a tick.
+struct Lines { milli: u32, at: Option<std::time::Instant>, n: u32, skipped: [u32; 2], summed: Option<std::time::Instant>, held: u32, pending: Vec<Clear> }
 
 impl Lines {
     const BURST: u32 = 30;
     const PER_SECOND: u32 = 3;
     const SUM_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
-    const fn new() -> Self { Self { milli: 0, at: None, n: 0, skipped: [0; 2], summed: None, held: 0 } }
+    const fn new() -> Self { Self { milli: 0, at: None, n: 0, skipped: [0; 2], summed: None, held: 0, pending: Vec::new() } }
 
     fn take(&mut self, now: std::time::Instant) -> bool {
         let full = u64::from(Self::BURST) * 1000;
@@ -231,16 +233,30 @@ impl Lines {
         written
     }
 
-    /// The clear to note for `hash` on `guid`, and whether its line is
-    /// written now. Only an immediate clear on a person not our own, and
-    /// whatever the guard decided, a let-through included.
+    /// The clear to note for `hash` on `guid`, and whether its line is kept
+    /// for the next tick (else only counted). Only an immediate clear on a
+    /// person not our own, let-throughs included.
     fn record(&mut self, hash: u64, own: bool, state: Option<u32>, what: Do, now: std::time::Instant) -> Option<(Clear, bool)> {
         if hash != n::CLEAR_PED_TASKS_IMMEDIATELY || own { return None; }
         self.n = self.n.wrapping_add(1);
         let clear = Clear { n: self.n, state, what };
-        let written = self.take(now);
-        if !written { self.skipped[usize::from(what != Do::Call)] += 1; }
-        Some((clear, written))
+        let kept = self.pending.len() < Self::BURST as usize && self.take(now);
+        if kept { self.pending.push(clear); } else { self.skipped[usize::from(what != Do::Call)] += 1; }
+        Some((clear, kept))
+    }
+
+    /// Takes a kept line back: written at once instead (see [`unanswered`]).
+    fn drop_pending(&mut self, n: u32) {
+        self.pending.retain(|c| c.n != n);
+    }
+
+    /// The kept lines, and the summary when one is due, for the tick.
+    fn flush_lines(&mut self, held: u32, now: std::time::Instant) -> Vec<String> {
+        let mut out: Vec<String> = self.pending.drain(..).map(|c| c.line()).collect();
+        if let Some(sum) = self.sum(held, now) {
+            out.push(sum);
+        }
+        out
     }
 
     /// Every [`Self::SUM_EVERY`] at most, when something is to be said.
@@ -258,7 +274,8 @@ static LINES: std::sync::Mutex<Lines> = std::sync::Mutex::new(Lines::new());
 
 thread_local! {
     /// The last immediate clear on another person on this thread, and
-    /// whether its line was written.
+    /// whether its line was written. Lines are written at the tick, never
+    /// before the call, so this is false until [`unanswered`] writes it.
     static LAST_CLEAR: std::cell::Cell<Option<(Clear, bool)>> = const { std::cell::Cell::new(None) };
 }
 
@@ -273,26 +290,41 @@ fn late_line(last: Option<(Clear, bool)>, first: bool) -> Option<String> {
 /// (or its gentle stand-in) came back unanswered.
 pub(super) fn unanswered() {
     let first = crate::native_task_order::last_refusal().is_some_and(|r| r.first);
-    if let Some(line) = late_line(LAST_CLEAR.take(), first) { crate::native_task_order::say(&line); }
+    let last = LAST_CLEAR.take();
+    if let Some(line) = late_line(last, first) {
+        if let Some((clear, _)) = last {
+            LINES.lock().unwrap_or_else(|e| e.into_inner()).drop_pending(clear.n);
+        }
+        crate::native_task_order::say(&line);
+    }
 }
 
-/// What to do with a native call on the entity in its first two slots.
-/// `player` asks the game who our own person is.
-pub(super) fn check(hash: u64, args: &[u64], player: impl FnOnce() -> Guid) -> Do {
+fn check_with(
+    hash: u64,
+    args: &[u64],
+    read_state: impl FnOnce([u64; 2]) -> Option<u32>,
+    player: impl FnOnce() -> Guid,
+    lines: &std::sync::Mutex<Lines>,
+) -> Do {
     if hash == n::DELETE_PED && ENABLED.load(Ordering::Relaxed) { SEEN.fetch_or(64, Ordering::Relaxed); }
-    if !ends_ragdoll(hash) || args.len() < 2 { return Do::Call; }
+    if !ends_ragdoll(hash) { return Do::Call; }
+    // Whatever comes of it, an earlier clear is no longer the one this call's
+    // answer is about.
+    if hash == n::CLEAR_PED_TASKS_IMMEDIATELY { LAST_CLEAR.set(None); }
+    if args.len() < 2 { return Do::Call; }
     let guid = [args[0], args[1]];
-    let sample = crate::pool::with_native_lock(|_| state(guid)).flatten();
     let mut player = Some(player);
     let mut ask = move || own_player(guid, player.take().map_or(Guid::NONE, |p| p()));
-    // Asked for every immediate clear, to know whose it is for the log.
+    // Asked for every immediate clear, to know whose it is for the log; and
+    // asked first: the state is read last, as near the call as it can be.
     let own = (hash == n::CLEAR_PED_TASKS_IMMEDIATELY).then(&mut ask);
+    let sample = read_state(guid);
     let what = decide(hash, || sample, || own.unwrap_or_else(&mut ask));
     if let Some(own) = own {
-        let noted = LINES.lock().unwrap_or_else(|e| e.into_inner()).record(hash, own, sample, what, std::time::Instant::now());
-        // Written at once, before the call: the native lock is not held here.
-        if let Some((clear, true)) = noted { crate::native_task_order::say(&clear.line()); }
-        LAST_CLEAR.set(noted);
+        // Kept for the tick, not written here: a write between the read and
+        // the call would hold the call back for as long as the file takes.
+        let noted = lines.lock().unwrap_or_else(|e| e.into_inner()).record(hash, own, sample, what, std::time::Instant::now());
+        LAST_CLEAR.set(noted.map(|(clear, _)| (clear, false)));
     }
     if ENABLED.load(Ordering::Relaxed) {
         if sample.is_some_and(|s| s & 15 == 2) {
@@ -304,6 +336,18 @@ pub(super) fn check(hash: u64, args: &[u64], player: impl FnOnce() -> Guid) -> D
     WATCH.set(observed(WATCH.get(), hash, guid, what));
     if what != Do::Call { HELD.fetch_add(1, Ordering::Relaxed); }
     what
+}
+
+/// What to do with a native call on the entity in its first two slots.
+/// `player` asks the game who our own person is.
+pub(super) fn check(hash: u64, args: &[u64], player: impl FnOnce() -> Guid) -> Do {
+    check_with(
+        hash,
+        args,
+        |guid| crate::pool::with_native_lock(|_| state(guid)).flatten(),
+        player,
+        &LINES,
+    )
 }
 
 #[cfg(test)]
@@ -386,7 +430,9 @@ mod tests {
         }
         assert_eq!(written, Lines::BURST as usize, "a burst is written whole, then held to the rate");
         assert_eq!(lines.skipped, [35, 35]);
-        // A second later the rate allows a few more.
+        // The tick writes the kept ones; a second later the rate allows a few more.
+        assert_eq!(lines.pending.len(), Lines::BURST as usize);
+        lines.pending.clear();
         let t1 = t0 + std::time::Duration::from_secs(1);
         let more = (0..10).filter(|_| lines.record(n::CLEAR_PED_TASKS_IMMEDIATELY, false, None, Do::Call, t1).unwrap().1).count();
         assert_eq!(more, Lines::PER_SECOND as usize);
@@ -432,5 +478,59 @@ mod tests {
     fn other_natives_cost_no_lookup() {
         assert_eq!(decide(n::SET_ENTITY_HEALTH, || unreachable!(), || unreachable!()), Do::Call);
         assert_eq!(check(n::SET_ENTITY_COORDS, &[1], || unreachable!()), Do::Call);
+    }
+
+    #[test]
+    fn an_immediate_clear_reads_the_state_last_and_writes_nothing_before_the_call() {
+        let lines = std::sync::Mutex::new(Lines::new());
+        let order: std::cell::RefCell<Vec<&'static str>> = std::cell::RefCell::new(Vec::new());
+        let ped = [11u64, 22u64];
+        let me = Guid { low: 99, high: 99 };
+        let action = check_with(
+            n::CLEAR_PED_TASKS_IMMEDIATELY,
+            &ped,
+            |_| { order.borrow_mut().push("state"); Some(ANIMATED) },
+            || { order.borrow_mut().push("player"); me },
+            &lines,
+        );
+        assert_eq!(action, Do::Call);
+        assert_eq!(*order.borrow(), ["player", "state"], "the state is read last, right before the call");
+        // Its line waits for the tick; if the call faults first, it is
+        // written then (and not again at the tick).
+        assert!(late_line(LAST_CLEAR.get(), true).is_some());
+        let flushed = lines.lock().unwrap().flush_lines(0, std::time::Instant::now());
+        assert_eq!(flushed, ["limp-guard: immediate clear #1 on another person, state 0x5: called"]);
+        assert!(lines.lock().unwrap().flush_lines(0, std::time::Instant::now()).is_empty());
+
+        // The gentle stand-in the guard calls on its own keeps the clear it
+        // stands in for: its fault is that clear's.
+        let before = LAST_CLEAR.get();
+        assert_eq!(check_with(n::CLEAR_PED_TASKS, &ped, |_| unreachable!(), || unreachable!(), &lines), Do::Call);
+        assert_eq!(LAST_CLEAR.get(), before);
+        // A clear with too few slots to read is no longer about the last one.
+        assert_eq!(check_with(n::CLEAR_PED_TASKS_IMMEDIATELY, &[1], |_| unreachable!(), || unreachable!(), &lines), Do::Call);
+        assert_eq!(LAST_CLEAR.get(), None);
+    }
+
+    #[test]
+    fn a_line_kept_for_the_tick_is_written_once_when_its_call_faults() {
+        let t0 = std::time::Instant::now();
+        let mut lines = Lines::new();
+        let (clear, kept) = lines.record(n::CLEAR_PED_TASKS_IMMEDIATELY, false, Some(ANIMATED), Do::Call, t0).unwrap();
+        assert!(kept);
+        lines.drop_pending(clear.n);
+        assert!(lines.flush_lines(0, t0).is_empty(), "written at the fault, not again at the tick");
+        // The queue never holds more than a burst: the rest are counted,
+        // even when no tick has drained it by the time the rate refills.
+        for _ in 0..(Lines::BURST + 5) {
+            lines.record(n::CLEAR_PED_TASKS_IMMEDIATELY, false, None, Do::Call, t0 + std::time::Duration::from_secs(60));
+        }
+        assert_eq!(lines.pending.len(), Lines::BURST as usize);
+        assert_eq!(lines.skipped, [5, 0]);
+        for _ in 0..10 {
+            lines.record(n::CLEAR_PED_TASKS_IMMEDIATELY, false, None, Do::Call, t0 + std::time::Duration::from_secs(120));
+        }
+        assert_eq!(lines.pending.len(), Lines::BURST as usize, "an undrained queue stays capped");
+        assert_eq!(lines.skipped, [15, 0]);
     }
 }
