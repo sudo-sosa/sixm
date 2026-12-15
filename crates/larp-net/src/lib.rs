@@ -2243,6 +2243,82 @@ mod tests {
         );
     }
 
+    /// In a small session, shared vehicles (spawned or occupied parked) between
+    /// `RELEVANT` and `SMALL_RELEVANT` keep updating so a remote driver's car
+    /// does not freeze at 400 m, while ambient peds and empty parked cars stay
+    /// scoped to `RELEVANT`.
+    #[test]
+    fn a_small_session_keeps_shared_vehicle_states_coming_past_relevant() {
+        let (_rt, _server, addr) = serve();
+        let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+        let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+        assert!(wait_within(&a, Duration::from_secs(5), |v| v.players.len() == 1).is_some());
+        let ib = wait_within(&b, Duration::from_secs(5), |v| v.players.len() == 1).expect("bob sees alice").id.unwrap();
+        let far = server::RELEVANT + 30.0;
+        assert!(far < server::SMALL_RELEVANT);
+        a.send_state(PlayerState { seq: 1, pos: [0.0, 0.0, 0.0], ..PlayerState::default() });
+        b.send_state(PlayerState { seq: 1, pos: [far, 0.0, 0.0], ..PlayerState::default() });
+        assert!(wait_within(&a, Duration::from_secs(5), |v| v.states.get(&ib).is_some_and(|s| s.0.seq == 1)).is_some());
+
+        b.spawn_object(ObjectKind::Vehicle, 0x3d45_e1e6_9ec0_9232, [far, 0.0, 0.0], 0.0);
+        b.share(ObjectKind::Ped, 0x1111, [far, 0.0, 0.0], 0.0, 1);
+        b.share(ObjectKind::Vehicle, 0x2222, [far, 0.0, 0.0], 0.0, PARKED_TAG | 1);
+        let va = wait_within(&a, Duration::from_secs(5), |v| v.objects.len() == 3)
+            .expect("alice should know all three objects");
+        let veh_id = va.objects.values().find(|o| o.kind == ObjectKind::Vehicle && o.tag == 0).unwrap().id;
+        let ped_id = va.objects.values().find(|o| o.kind == ObjectKind::Ped).unwrap().id;
+        let parked_id = va.objects.values().find(|o| o.kind == ObjectKind::Vehicle && o.tag & PARKED_TAG != 0).unwrap().id;
+
+        // Let feeds rank with everyone and all objects at `far` (430 m).
+        std::thread::sleep(Duration::from_millis(300));
+
+        // Non-ambient shared vehicle keeps receiving states past RELEVANT.
+        for seq in 1..=4 {
+            b.send_object_state(veh_id, PlayerState {
+                seq,
+                time: seq * 100,
+                pos: [far + seq as f32, 0.0, 0.0],
+                ..PlayerState::default()
+            });
+            assert!(
+                wait_within(&a, Duration::from_millis(500), |v| v.object_states.get(&veh_id).is_some_and(|s| s.0.seq == seq)).is_some(),
+                "shared vehicle state seq {seq} should reach alice at {far} m"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        // Ambient ped and unoccupied parked car stay scoped to RELEVANT (<= 400 m).
+        b.send_object_state(ped_id, PlayerState { seq: 1, time: 100, pos: [far, 0.0, 0.0], ..PlayerState::default() });
+        b.send_object_state(parked_id, PlayerState { seq: 1, time: 100, pos: [far, 0.0, 0.0], ..PlayerState::default() });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!a.view().object_states.contains_key(&ped_id), "ambient ped must stay within RELEVANT");
+        assert!(!a.view().object_states.contains_key(&parked_id), "unoccupied parked car must stay within RELEVANT");
+
+        // Once bob drives the parked car, it also updates out to SMALL_RELEVANT.
+        b.send_state(PlayerState {
+            seq: 2,
+            time: 200,
+            pos: [far, 0.0, 0.0],
+            vehicle: 0x2222,
+            seat_parent: parked_id,
+            seat: -1,
+            flags: flags::IN_VEHICLE | flags::DRIVER | flags::ENGINE,
+            ..PlayerState::default()
+        });
+        assert!(wait_within(&a, Duration::from_secs(5), |v| v.states.get(&ib).is_some_and(|s| s.0.seq == 2)).is_some());
+        std::thread::sleep(Duration::from_millis(300));
+        b.send_object_state(parked_id, PlayerState {
+            seq: 2,
+            time: 300,
+            pos: [far + 2.0, 0.0, 0.0],
+            ..PlayerState::default()
+        });
+        assert!(
+            wait_within(&a, Duration::from_millis(500), |v| v.object_states.get(&parked_id).is_some_and(|s| s.0.seq == 2)).is_some(),
+            "occupied parked car should update past RELEVANT in a small session"
+        );
+    }
+
     /// Car radio datagrams reach nearby peers in the same zone for both a
     /// player's own car and a shared vehicle, enforcing ownership and zones.
     #[test]

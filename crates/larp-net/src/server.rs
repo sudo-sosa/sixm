@@ -748,7 +748,6 @@ impl Hub {
             if let Some(p) = self.peers.get_mut(&id) {
                 p.feed.set_small(small);
             }
-            let near = |pos: [f32; 3]| Some(dist(pos, at)).filter(|d| *d <= RELEVANT);
             let reach = if small { SMALL_RELEVANT } else { RELEVANT };
             let players = self.peers.iter()
                 .filter(|(other, p)| **other != id && p.zone == zone)
@@ -756,7 +755,10 @@ impl Hub {
                 .collect();
             let objects = self.objects.values()
                 .filter(|o| o.owner != id && self.zone_of(o.owner) == zone)
-                .filter_map(|o| Some((o.id, near(o.pos)?, o.kind == ObjectKind::Ped, !ambient(o))))
+                .filter_map(|o| {
+                    let limit = if small && small_vehicle(self, o) { SMALL_RELEVANT } else { RELEVANT };
+                    Some((o.id, Some(dist(o.pos, at)).filter(|d| *d <= limit)?, o.kind == ObjectKind::Ped, !ambient(o)))
+                })
                 .collect();
             if let Some(p) = self.peers.get_mut(&id) {
                 p.feed.rank(now, players, objects);
@@ -786,10 +788,13 @@ impl Hub {
     fn state_audience(&mut self, thing: Thing, at: [f32; 3], but: u32, changed: bool, everyone: bool) -> Vec<(Outbox, bool)> {
         let (zone, now) = (self.zone_of(but), Instant::now());
         self.rank_feeds(now);
-        let (street, vehicle) = match thing {
-            Thing::Object(id) => self.objects.get(&id).map_or((false, None), |o|
-                (o.street.is_some(), (o.kind == ObjectKind::Vehicle).then_some(id))),
-            Thing::Player(_) => (false, None),
+        let (street, vehicle, extended) = match thing {
+            Thing::Object(id) => self.objects.get(&id).map_or((false, None, false), |o| (
+                o.street.is_some(),
+                (o.kind == ObjectKind::Vehicle).then_some(id),
+                small_vehicle(self, o),
+            )),
+            Thing::Player(_) => (false, None, true),
         };
         self.peers
             .iter_mut()
@@ -797,10 +802,7 @@ impl Hub {
             .filter_map(|(_, p)| {
                 // A car they ride in: all of it, always.
                 let riding = subscribed_passenger(vehicle, p.seat_parent, p.passenger_at);
-                let reach = match thing {
-                    Thing::Player(_) if p.feed.small() => SMALL_RELEVANT,
-                    _ => RELEVANT,
-                };
+                let reach = if extended && p.feed.small() { SMALL_RELEVANT } else { RELEVANT };
                 let near = p.pos.is_none_or(|q| dist(q, at) <= reach);
                 (riding || everyone || (near && p.feed.state(thing, changed, now)))
                     .then(|| (p.out.clone(), p.mod_bits & crate::world::COMPACT_STATE != 0))
@@ -950,6 +952,13 @@ fn occupied_parked(h: &Hub, o: &NetObject) -> bool {
     o.kind == ObjectKind::Vehicle && o.tag & PARKED_TAG != 0 && h.peers.values().any(|p|
         h.zone_of(o.owner) == p.zone && p.seat_parent == Some(o.id)
             && p.driver_at.into_iter().chain(p.passenger_at).any(|t| t.elapsed() < Duration::from_secs(2)))
+}
+
+/// In a small session a car goes as far as its player: a shared car (one
+/// made, a street or race car) or a parked one somebody sits in. Otherwise
+/// a player 400 to 500 m off kept coming while their car stood still.
+fn small_vehicle(h: &Hub, o: &NetObject) -> bool {
+    o.kind == ObjectKind::Vehicle && (!ambient(o) || occupied_parked(h, o) || owner_driving(h, o))
 }
 
 fn share_class(kind: ObjectKind, tag: u32) -> usize {
