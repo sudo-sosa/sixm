@@ -108,16 +108,16 @@ pub fn is_driver_of_object(state: &PlayerState, object_id: u32) -> bool {
 
 /// Validates and clamps a playback offset (seconds) before it reaches the
 /// engine. Rejects NaN, infinity and negative values; caps at the track's
-/// known duration (leaving a 0.5 s tail margin when `dur_s > 0.5`) or
-/// [`RADIO_MAX_TRACK_TIME_S`] when duration is unknown.
+/// known duration (leaving a 0.5 s tail margin when `dur_s > 0.5`) and never
+/// exceeds [`RADIO_MAX_TRACK_TIME_S`].
 pub fn clamp_track_time_s(target_s: f64, known_dur_s: Option<f64>) -> Option<f64> {
     if !target_s.is_finite() || target_s < 0.0 {
         return None;
     }
     let cap = match known_dur_s {
         Some(dur_s) if dur_s.is_finite() && dur_s > 0.0 => {
-            let bounded = dur_s.min(RADIO_MAX_TRACK_TIME_S);
-            if bounded > 0.5 { bounded - 0.5 } else { bounded }
+            let tail = if dur_s > 0.5 { dur_s - 0.5 } else { dur_s };
+            tail.min(RADIO_MAX_TRACK_TIME_S)
         }
         _ => RADIO_MAX_TRACK_TIME_S,
     };
@@ -355,6 +355,9 @@ pub fn normalize_radio_reading(
     if let Some((list_hash, sound_hash, cur_s)) = track
         && list_hash != 0
         && sound_hash != 0
+        && cur_s.is_finite()
+        && cur_s >= 0.0
+        && cur_s < RADIO_MAX_TRACK_TIME_S
         && let Some(clamped_s) = clamp_track_time_s(cur_s, None)
     {
         rad.flags |= RADIO_HAS_TRACK;
@@ -679,9 +682,12 @@ pub fn plan_track_sync(
             return RadioTrackAction::None;
         }
         let known_dur = (dur_s.is_finite() && dur_s > 0.0).then_some(dur_s);
-        if let Some(d) = known_dur
-            && raw_target_s >= d - RADIO_NEAR_END_GUARD_S
-        {
+        // The wire timestamp saturates at `RADIO_MAX_TRACK_TIME_S` (1 h), so on
+        // mixes longer than 1 h (or when duration is unknown) treat the wire cap
+        // like track end to avoid endless 4 s backwards seeks.
+        let sync_end = known_dur
+            .map_or(RADIO_MAX_TRACK_TIME_S, |d| d.min(RADIO_MAX_TRACK_TIME_S));
+        if raw_target_s >= sync_end - RADIO_NEAR_END_GUARD_S {
             return RadioTrackAction::None;
         }
         let Some(clamped_target) = clamp_track_time_s(raw_target_s, known_dur) else {
@@ -2074,8 +2080,10 @@ mod tests {
         assert!(!neg_track.has_track());
 
         let huge_track = normalize_radio_reading(true, 0xAAAA, Some((0x11, 0x22, 999_999.0)));
-        assert!(huge_track.has_track());
-        assert_eq!(huge_track.track_time_ms, MAX_RADIO_TRACK_TIME_MS);
+        assert!(huge_track.enabled());
+        assert_eq!(huge_track.station_hash, 0xAAAA);
+        assert!(!huge_track.has_track());
+        assert_eq!(huge_track.track_time_ms, 0);
     }
 
     /// One reading through a tracker, sent whenever it is due.
@@ -2733,11 +2741,11 @@ mod tests {
         assert_eq!(clamp_track_time_s(500.0, Some(f64::NAN)), Some(500.0));
         assert_eq!(
             clamp_track_time_s(10_000.0, Some(20_000.0)),
-            Some(RADIO_MAX_TRACK_TIME_S - 0.5)
+            Some(RADIO_MAX_TRACK_TIME_S)
         );
 
         // `plan_track_sync` clamps absurd network timestamps (u32::MAX ms)
-        // on ForceTrack and on Seek with unknown duration, and skips Seek near end.
+        // on ForceTrack and skips Seek past the near-end / wire-cap guard.
         let absurd = song_radio(0x1111, 0x5555, u32::MAX);
         let mut st = RadioTrackState::default();
         let mut lim = PeerRetuneLimiter::for_track_force();
@@ -2753,9 +2761,15 @@ mod tests {
             plan_track_sync(&mut st, &absurd, 1_000, 1_200, Some((0x5555, 5.0, 180.0)), false, 6000.0, &mut lim),
             RadioTrackAction::None
         );
-        match plan_track_sync(&mut st, &absurd, 1_000, 1_200, Some((0x5555, 5.0, 0.0)), false, 6000.0, &mut lim) {
-            RadioTrackAction::Seek { target_s, .. } => assert_eq!(target_s, RADIO_MAX_TRACK_TIME_S),
-            other => panic!("expected clamped Seek, got {other:?}"),
+        assert_eq!(
+            plan_track_sync(&mut st, &absurd, 1_000, 1_200, Some((0x5555, 5.0, 0.0)), false, 6000.0, &mut lim),
+            RadioTrackAction::None
+        );
+        // Valid in-range offset still seeks when duration is unknown (`0.0`).
+        let normal = song_radio(0x1111, 0x5555, 200_000);
+        match plan_track_sync(&mut st, &normal, 1_000, 1_200, Some((0x5555, 5.0, 0.0)), false, 6000.0, &mut lim) {
+            RadioTrackAction::Seek { target_s, .. } => assert!((target_s - 200.2).abs() < 1e-6),
+            other => panic!("expected Seek with unknown duration below 1 h cap, got {other:?}"),
         }
         // Rejects non-finite local playback time or clock.
         assert_eq!(
@@ -2965,5 +2979,115 @@ mod tests {
             plan_track_sync(&mut st3, &song_radio(3, 30, 5_000), 100, 100, Some((0x9999, 5.0, 180.0)), false, 3300.0, &mut force_lim),
             RadioTrackAction::ForceTrack { .. }
         ));
+    }
+
+    #[test]
+    fn clamp_track_time_only_applies_tail_margin_near_real_duration() {
+        // Tracks longer than 1 h do not lose 0.5 s from the wire cap itself;
+        // the 0.5 s tail margin only applies near the track's own duration.
+        assert_eq!(clamp_track_time_s(3599.8, Some(5400.0)), Some(3599.8));
+        assert_eq!(
+            clamp_track_time_s(10_000.0, Some(20_000.0)),
+            Some(RADIO_MAX_TRACK_TIME_S)
+        );
+        assert_eq!(clamp_track_time_s(3600.0, Some(3600.0)), Some(3599.5));
+    }
+
+    #[test]
+    fn long_mix_past_one_hour_never_enters_backwards_seek_loop() {
+        // Build 191 sender playing a 90-min mix past 1 h sends saturated
+        // `MAX_RADIO_TRACK_TIME_MS` (3_600_000 ms). Receiver must never enter
+        // a 4 s backwards-seek stutter loop at 3599.50s / 3600.00s.
+        let saturated = song_radio(0xACBC_6409, 0x5555, MAX_RADIO_TRACK_TIME_MS);
+        let mut st = RadioTrackState::default();
+        let mut lim = PeerRetuneLimiter::for_track_force();
+
+        // Even far behind on the same mix, a saturated timestamp cannot place
+        // the driver's real offset past 3600 s.
+        assert_eq!(
+            plan_track_sync(
+                &mut st,
+                &saturated,
+                1_000,
+                1_100,
+                Some((0x5555, 2367.22, 5400.0)),
+                false,
+                1_100.0,
+                &mut lim,
+            ),
+            RadioTrackAction::None
+        );
+
+        // Playing forward past 3600 s over 20 s of ticks produces zero rewinds.
+        for step_i in 0..400u32 {
+            let now_ms = 5_000.0 + f64::from(step_i) * 50.0;
+            let clock_ms = now_ms as u32;
+            let local_s = 3599.50 + f64::from(step_i) * 0.05;
+            let action = plan_track_sync(
+                &mut st,
+                &saturated,
+                clock_ms - 60,
+                clock_ms,
+                Some((0x5555, local_s, 5400.0)),
+                false,
+                now_ms,
+                &mut lim,
+            );
+            assert_eq!(action, RadioTrackAction::None, "rewound at local_s={local_s:.2}");
+        }
+
+        // Unknown duration (`dur_s = 0.0`) past the 1 h wire cap also never seeks backwards.
+        assert_eq!(
+            plan_track_sync(
+                &mut st,
+                &saturated,
+                30_000,
+                30_100,
+                Some((0x5555, 3604.0, 0.0)),
+                false,
+                30_100.0,
+                &mut lim,
+            ),
+            RadioTrackAction::None
+        );
+
+        // Before the 1 h cap, a >3600 s mix still syncs drift normally.
+        let mid_mix = song_radio(0xACBC_6409, 0x5555, 2_000_000);
+        match plan_track_sync(
+            &mut st,
+            &mid_mix,
+            40_000,
+            40_200,
+            Some((0x5555, 1990.0, 5400.0)),
+            false,
+            40_200.0,
+            &mut lim,
+        ) {
+            RadioTrackAction::Seek { target_s, drift_s } => {
+                assert!((target_s - 2000.2).abs() < 1e-6);
+                assert!((drift_s - 10.2).abs() < 1e-6);
+            }
+            other => panic!("expected Seek below 1 h cap, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sender_omits_track_past_wire_cap_for_build_191_compatibility() {
+        // Below the 1 h wire cap, track metadata is included normally.
+        let under = normalize_radio_reading(true, 0xACBC_6409, Some((0x11, 0x22, 3599.5)));
+        assert!(under.enabled() && under.has_track() && under.track_time_valid());
+        assert_eq!(under.track_time_ms, 3_599_500);
+
+        // At or past the 1 h wire cap, keep station ON but omit track metadata
+        // so Build 191 servers relay it, Build 191 peers never rewind-loop at
+        // 3599.50s, and our own send tracker does not trigger 1.55 s time-jumps.
+        for cur_s in [3600.0, 4200.0, 999_999.0] {
+            let over = normalize_radio_reading(true, 0xACBC_6409, Some((0x11, 0x22, cur_s)));
+            assert!(over.enabled(), "station stayed ON at {cur_s}s");
+            assert_eq!(over.station_hash, 0xACBC_6409);
+            assert!(!over.has_track(), "track omitted at {cur_s}s");
+            assert_eq!(over.track_time_ms, 0);
+            assert!(over.track_time_valid());
+        }
     }
 }
