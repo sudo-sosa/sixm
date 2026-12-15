@@ -213,7 +213,7 @@ const SWEEP_MOST: usize = 4;
 /// cars doubled after each reload (2026-12-12). Boats stay each game's own
 /// (see `scan`).
 pub fn sweep_doubles(m: &Mod) {
-    if !crate::story::free(m) { return; }
+    if !crate::story::free(m) || !crate::npcs::clearing() { return; }
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -296,24 +296,45 @@ fn leftovers(
     out
 }
 
+/// Whether a person standing in one of our copies may be taken away: only
+/// when the game answered that it is no mission's and on foot. A question
+/// the game left unanswered (a refused native) keeps the person.
+fn sweepable_ped(mission: Option<bool>, in_vehicle: Option<bool>) -> bool {
+    mission == Some(false) && in_vehicle == Some(false)
+}
+
+/// A person that is never a leftover: a walker we share, our own hidden
+/// character, or a body a player is about to be put into.
+fn sweep_ped_protected(shared_by_us: bool, own_skin: bool, pending_player: bool) -> bool {
+    shared_by_us || own_skin || pending_player
+}
+
 /// People the same way: a person of one of our copies' model standing in it
 /// (within half a metre), nobody's and on foot, is a copy an earlier load
 /// left behind. It is taken back and retired; the copy stays. A walker we
 /// share is ours, not a leftover.
 fn sweep_people(m: &Mod) {
-    let player = game::player_ped(m);
+    // Not knowing who we are, we could take ourselves for a leftover.
+    let Some(player) = game::player_ped(m) else { return };
     let mut people: Vec<(Guid, SweepRole, u64, Vector3)> = Vec::new();
     for g in crate::pool::peds().unwrap_or_default() {
-        if Some(g) == player || puppets::retired(g) {
+        if g == player || puppets::retired(g) {
             continue;
         }
         let (Some(model), Some(at)) = (world::model_of(m, g), game::coords(m, g)) else { continue };
         let copy = puppets::is_puppet(g) || crate::objects::is_object(g) || crate::is_ours(g);
-        people.push((g, sweep_role(copy, crate::npcs::is_shared(g)), model, at));
+        let protected = sweep_ped_protected(
+            crate::npcs::is_shared(g),
+            crate::skin::is_own(g),
+            puppets::pending_player_ped(g, model, at),
+        );
+        people.push((g, sweep_role(copy, protected), model, at));
     }
     let gone = leftovers(&people, |g| {
-        !m.call(n::IS_ENTITY_A_MISSION_ENTITY, &Args::new().guid(g)).is_some_and(|r| r.bool())
-            && game::in_any_vehicle(m, g) == Some(false)
+        sweepable_ped(
+            m.call(n::IS_ENTITY_A_MISSION_ENTITY, &Args::new().guid(g)).map(|r| r.bool()),
+            game::in_any_vehicle(m, g),
+        )
     });
     let mut swept = 0u32;
     for g in gone {
@@ -462,5 +483,23 @@ mod tests {
         assert!(!parked_scan_active(true, false), "do not share or clear parked cars when traffic sharing is off");
         assert!(!parked_scan_active(false, true));
         assert!(parked_scan_active(true, true));
+    }
+
+    #[test]
+    fn a_person_is_swept_only_on_answers_and_never_our_own() {
+        assert!(sweepable_ped(Some(false), Some(false)));
+        assert!(!sweepable_ped(None, Some(false)), "mission question unanswered: kept");
+        assert!(!sweepable_ped(Some(true), Some(false)), "a mission's");
+        assert!(!sweepable_ped(Some(false), None), "vehicle question unanswered: kept");
+        assert!(!sweepable_ped(Some(false), Some(true)), "in a vehicle");
+
+        assert!(!sweep_ped_protected(false, false, false));
+        assert!(sweep_ped_protected(true, false, false), "a walker we share");
+        assert!(sweep_ped_protected(false, true, false), "our own hidden character");
+        assert!(sweep_ped_protected(false, false, true), "a body a player is about to get");
+        // A protected person standing in one of our copies stays.
+        let copy = (Guid { low: 1, high: 1 }, SweepRole::Copy, 7, Vector3::new(0.0, 0.0, 0.0));
+        let own = (Guid { low: 2, high: 2 }, sweep_role(false, sweep_ped_protected(false, true, false)), 7, Vector3::new(0.1, 0.0, 0.0));
+        assert!(leftovers(&[copy, own], |_| true).is_empty());
     }
 }
