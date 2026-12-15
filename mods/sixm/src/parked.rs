@@ -109,10 +109,21 @@ fn parked_and_empty(
     (-1..count).all(|index| seat(index) == Some(None))
 }
 
+fn parked_should_release(seen: bool, share_traffic: bool) -> bool {
+    !share_traffic || !seen
+}
+
+fn parked_scan_active(together: bool, share_traffic: bool) -> bool {
+    together && share_traffic
+}
+
 /// From the population's tick. `together`: someone is near enough to share
-/// with; `ours_at`: whether a spot is in our charge; `seen`: whether another
-/// player is near enough to see it.
-pub fn scan(m: &Mod, client: &Client, view: &View, together: bool, quiet: bool, ours_at: &dyn Fn(Vector3) -> bool, seen: &dyn Fn(Vector3) -> bool, covered: &dyn Fn(u64, Vector3) -> bool, shared_vehicle_spot: &dyn Fn(Vector3) -> bool) {
+/// with; `quiet`: none of ours is shared (a race without traffic);
+/// `share_traffic`: whether traffic sharing (`sixm:traffic`) is enabled;
+/// `ours_at`: whether a spot is in our charge; `seen`: whether another player
+/// is near enough to see it.
+#[allow(clippy::too_many_arguments)]
+pub fn scan(m: &Mod, client: &Client, view: &View, together: bool, quiet: bool, share_traffic: bool, ours_at: &dyn Fn(Vector3) -> bool, seen: &dyn Fn(Vector3) -> bool, covered: &dyn Fn(u64, Vector3) -> bool, shared_vehicle_spot: &dyn Fn(Vector3) -> bool) {
     with(|s| s.pending.retain(|_, (_, at, ..)| at.elapsed() < PENDING_WAIT));
     let mine: Vec<(u32, [f32; 3])> = view
         .objects
@@ -120,19 +131,20 @@ pub fn scan(m: &Mod, client: &Client, view: &View, together: bool, quiet: bool, 
         .filter(|o| o.kind == ObjectKind::Vehicle && o.tag & PARKED_TAG != 0 && Some(o.owner) == view.id)
         .map(|o| (o.id, view.object_states.get(&o.id).map_or(o.pos, |s| s.0.pos)))
         .collect();
-    // Ours that no one needs: off the list, the car staying here.
+    // Ours that no one needs (or once traffic sharing is off): off the list,
+    // the car staying here.
     for (id, p) in &mine {
         // Scope loss alone is not retirement: the original owner can still be
         // driving a car marked PARKED_TAG. Absence of a local handle is not
         // evidence that the car is empty, either; objects::tick handles loss.
         // `quiet`: none of ours is shared (a race without traffic).
-        if (quiet || !seen(Vector3::new(p[0], p[1], p[2])))
+        if (quiet || parked_should_release(seen(Vector3::new(p[0], p[1], p[2])), share_traffic))
             && objects::seat_vehicle(*id).is_some_and(|g| world::existence(m, g) == Some(true) && stationary_and_unoccupied(m, g))
         {
             client.remove_object(*id);
         }
     }
-    if !together {
+    if !parked_scan_active(together, share_traffic) {
         return;
     }
     let mut have = mine.len() + with(|s| s.pending.len());
@@ -439,5 +451,16 @@ mod tests {
         let far = vec![people[0], (leftover, SweepRole::Candidate, model, Vector3::new(101.0, 200.0, 30.0))];
         assert!(leftovers(&far, |_| true).is_empty());
         assert!(leftovers(&people, |_| false).is_empty());
+    }
+
+    #[test]
+    fn parked_scan_releases_idle_shares_and_stops_scanning_when_traffic_sharing_is_off() {
+        assert!(parked_should_release(true, false), "release idle parked shares when traffic sharing turns off");
+        assert!(parked_should_release(false, false));
+        assert!(parked_should_release(false, true));
+        assert!(!parked_should_release(true, true));
+        assert!(!parked_scan_active(true, false), "do not share or clear parked cars when traffic sharing is off");
+        assert!(!parked_scan_active(false, true));
+        assert!(parked_scan_active(true, true));
     }
 }

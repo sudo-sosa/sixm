@@ -622,6 +622,23 @@ fn vehicle_source(previous: Option<u32>, assigned: Option<u32>, sample: Option<(
         else { (LEADER_MAX_DISTANCE, REPLICA_MAX_AGE) };
     ((0.0..range).contains(&distance) && age <= freshness).then_some(id)
 }
+
+fn follower_traffic_source(
+    previous: Option<u32>,
+    assigned: Option<u32>,
+    sample: Option<(f32, Duration)>,
+    share_traffic: bool,
+) -> Option<u32> {
+    if !share_traffic {
+        return None;
+    }
+    vehicle_source(previous, assigned, sample)
+}
+
+fn population_lanes(foot: bool, traffic_source: Option<u32>, share_traffic: bool) -> [bool; LANES] {
+    let vehicles = share_traffic && traffic_source.is_some();
+    [foot, vehicles, vehicles]
+}
 const LANES: usize = 3;
 const FOOT: usize = 0;
 const MOVING: usize = 1;
@@ -792,6 +809,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         .map(|(id, (s, _))| (*id, s.pos))
         .collect();
     players.push((me, [here.x, here.y, here.z]));
+    let share_traffic = traffic();
     let assigned = view.population_leader.filter(|_| {
         clearing() && !crate::story::active(m) && view.world_now().is_some_and(|w| w.ambient)
     });
@@ -803,7 +821,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     let leader = vehicle_source(None, assigned, sample);
     let (traffic_source, old_source, foot) = with(|s| {
         let old_source = s.vehicle_source;
-        s.vehicle_source = vehicle_source(old_source, assigned, sample);
+        s.vehicle_source = follower_traffic_source(old_source, assigned, sample, share_traffic);
         let foot = s.coverage.as_ref().is_some_and(|c| c.usable(now, here, leader) && c.foot(now));
         (s.vehicle_source, old_source, foot)
     });
@@ -811,7 +829,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     // fill: its own people would take that room.
     let short = leader.is_some() && crate::crashfix::people_short();
     let foot = foot || short;
-    let lanes = [foot, traffic_source.is_some(), traffic_source.is_some()];
+    let lanes = population_lanes(foot, traffic_source, share_traffic);
     if lanes[FOOT] { world::ambient_ped_density(m, 0.0); }
     if lanes[MOVING] { world::ambient_moving_density(m, 0.0); }
     if lanes[PARKED] { world::ambient_parked_density(m, 0.0); }
@@ -973,10 +991,11 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     let replicas = if together && clearing() {
         realized_population(m, view, now)
     } else { RealizedPopulation::default() };
-    let (expected, ready) = traffic_source.map_or(([0; LANES], [0; LANES]), |id| leader_coverage(m, view, &replicas, id, here, now));
+    let coverage_source = traffic_source.or(leader);
+    let (expected, ready) = coverage_source.map_or(([0; LANES], [0; LANES]), |id| leader_coverage(m, view, &replicas, id, here, now));
     let next = with(|s| Coverage::next(s.coverage.as_ref(), now, here, leader, expected, ready));
     let new_lanes = [next.foot(now) || short, lanes[MOVING], lanes[PARKED]];
-    if new_lanes != lanes || old_source != traffic_source || (traffic_source.is_some() && with(|s| s.last_coverage_report.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)))) {
+    if new_lanes != lanes || old_source != traffic_source || (coverage_source.is_some() && with(|s| s.last_coverage_report.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)))) {
         with(|s| s.last_coverage_report = Some(now));
         let status = format!("ev=population_coverage foot_ready={} foot_expected={} moving_ready={} moving_expected={} parked_ready={} parked_expected={} suppress={:03b}",
             ready[FOOT], expected[FOOT], ready[MOVING], expected[MOVING], ready[PARKED], expected[PARKED],
@@ -991,7 +1010,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     // Clear only inside the actual overlap, not on a separate road or deck.
     let shared_vehicle_spot = |at| new_lanes[MOVING]
         && vehicle_leader_at.is_some_and(|p| in_authoritative_vehicle_scope(here, p, at));
-    crate::parked::scan(m, client, view, together, quiet, &ours_at, &seen_by_others,
+    crate::parked::scan(m, client, view, together, quiet, share_traffic, &ours_at, &seen_by_others,
         &|model, at| near_replica(&replicas.cars, model, at, SAME_SPOT), &shared_vehicle_spot);
     if !together {
         return;
@@ -1383,6 +1402,40 @@ mod tests {
         assert_eq!(vehicle_source(Some(1), Some(2), Some((80., fresh))), Some(2));
         assert_eq!(vehicle_source(Some(1), None, Some((80., fresh))), None);
         assert_eq!(vehicle_source(Some(1), Some(1), Some((f32::NAN, fresh))), None);
+    }
+
+    #[test]
+    fn traffic_off_keeps_leader_and_follower_vehicle_caps_symmetric() {
+        let fresh = Duration::from_millis(50);
+        let world = larp_net::World {
+            ambient: true,
+            traffic: Some(larp_net::proto::Density::try_from(0.6).unwrap()),
+            people: Some(larp_net::proto::Density::try_from(0.8).unwrap()),
+            ..Default::default()
+        };
+        // With traffic sharing off (`sixm:traffic = false`), a follower within 85 m
+        // must drop its vehicle source and NOT zero vehicle caps while the leader keeps 0.6.
+        let follower_src = follower_traffic_source(Some(1), Some(1), Some((20.0, fresh)), false);
+        assert_eq!(follower_src, None, "traffic sharing off must release retained vehicle source");
+        let follower_lanes = population_lanes(true, follower_src, false);
+        assert_eq!(follower_lanes, [true, false, false], "foot stays suppressed, vehicles do not");
+        let leader_lanes = population_lanes(false, None, false);
+        let leader_caps = population_caps(true, Some(world), leader_lanes[MOVING] || leader_lanes[PARKED], leader_lanes[FOOT]);
+        let follower_caps = population_caps(true, Some(world), follower_lanes[MOVING] || follower_lanes[PARKED], follower_lanes[FOOT]);
+        assert_eq!(leader_caps.0, 0.6);
+        assert_eq!(follower_caps.0, leader_caps.0, "leader and follower must see the same local traffic cap");
+        assert_eq!(follower_caps.1, 0.0, "foot ped lane remains independently suppressible");
+
+        // With traffic sharing on, a nearby follower suppresses local vehicles.
+        let active_src = follower_traffic_source(None, Some(1), Some((20.0, fresh)), true);
+        assert_eq!(active_src, Some(1));
+        let active_lanes = population_lanes(false, active_src, true);
+        assert_eq!(active_lanes, [false, true, true]);
+        assert_eq!(population_caps(true, Some(world), active_lanes[MOVING] || active_lanes[PARKED], active_lanes[FOOT]), (0.0, 0.8));
+
+        // In a no-ambient session (`world.ambient = false`), both leader and follower get (0, 0).
+        let empty = larp_net::World { ambient: false, ..world };
+        assert_eq!(population_caps(true, Some(empty), false, false), (0.0, 0.0));
     }
 
     #[test]
