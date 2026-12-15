@@ -432,10 +432,10 @@ fn main() {
             let admins = Admins { keys: std::sync::Arc::new(std::sync::RwLock::new(admins)), file: admins_path };
             let character_names = args.first_join.then(|| std::path::Path::new(&args.key).with_extension("character-names.json"));
             let builds = BuildPolicy { min_build: args.min_build, refuse: args.old_builds == config::OldBuilds::Refuse };
-            let range = PopulationRange { join: args.population_join, leave: args.population_leave };
-            if !(range.join >= 0.0 && range.leave >= range.join) {
-                return stop("population_leave must be at least population_join (m)".into());
-            }
+            let range = match check_population_range(args.population_join, args.population_leave) {
+                Ok(range) => range,
+                Err(why) => return stop(why.into()),
+            };
             let leader = args.population_leader.as_deref().map(str::trim).filter(|k| !k.is_empty());
             if leader.is_some_and(|k| !is_key(k)) {
                 let why = "a player's whole key, 64 hex digits (`leader <player>` shows it)";
@@ -557,6 +557,13 @@ fn find_player(server: &larp_net::server::Server, who: &str) -> Option<larp_net:
 /// A player's whole public key: 64 hex digits.
 fn is_key(k: &str) -> bool {
     k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn check_population_range(join: f32, leave: f32) -> Result<PopulationRange, &'static str> {
+    if !(join.is_finite() && leave.is_finite() && join >= 0.0 && leave >= join) {
+        return Err("population_join and population_leave must be finite metres with population_leave >= population_join");
+    }
+    Ok(PopulationRange { join, leave })
 }
 
 /// `leader`, `leader <player|key>`, `leader off`: who runs the people and
@@ -1927,5 +1934,17 @@ mod path_tests {
         let mut kept: Vec<PathPoint> = points.iter().map(|p| PathPoint { ms: p.ms, state: PlayerState { velocity: [7.0, 0.0, 0.0], ..p.state } }).collect();
         smooth_path(&mut kept, true);
         assert!(kept.iter().all(|p| p.state.velocity == [7.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn population_range_rejects_non_finite_values() {
+        assert_eq!(check_population_range(400.0, 500.0), Ok(PopulationRange { join: 400.0, leave: 500.0 }));
+        assert!(check_population_range(0.0, 0.0).is_ok());
+        assert!(check_population_range(500.0, 400.0).is_err());
+        assert!(check_population_range(-1.0, 100.0).is_err());
+        assert!(check_population_range(400.0, f32::INFINITY).is_err());
+        assert!(check_population_range(f32::INFINITY, f32::INFINITY).is_err());
+        assert!(check_population_range(f32::NAN, 500.0).is_err());
+        assert!(check_population_range(400.0, f32::NAN).is_err());
     }
 }
